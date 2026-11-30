@@ -140,6 +140,77 @@ ADDITIONAL_CONFIG = json.dumps({
     "multistream_overlap_shared_expert": True,
 }, separators=(",", ":"))
 
+# ── PD optimization profiles ────────────────────────────────────────────────
+# Each profile defines P/D-specific overrides. Baseline = original setup.
+# Inspired by GLM-5.3-Flash 033 asymmetric admission control.
+# Usage: --serial --mtp --profile opt_v1
+PD_PROFILES = {
+    "baseline": {
+        "description": "Original symmetric P/D config (64 seqs / 8192 batched both sides)",
+        "prefill": {
+            "max_num_seqs": 64,
+            "max_num_batched_tokens": 8192,
+            "gpu_memory_utilization": 0.9,
+            "cudagraph_mode": "FULL_DECODE_ONLY",
+        },
+        "decode": {
+            "max_num_seqs": 64,
+            "max_num_batched_tokens": 8192,
+            "gpu_memory_utilization": 0.9,
+            "cudagraph_mode": "FULL_DECODE_ONLY",
+        },
+    },
+    "opt_v1": {
+        "description": "Asymmetric admission: P tightly constrained (16 seqs / 4096 batched)",
+        "prefill": {
+            "max_num_seqs": 16,
+            "max_num_batched_tokens": 4096,
+            "gpu_memory_utilization": 0.9,
+            "cudagraph_mode": "FULL_DECODE_ONLY",
+        },
+        "decode": {
+            "max_num_seqs": 64,
+            "max_num_batched_tokens": 8192,
+            "gpu_memory_utilization": 0.9,
+            "cudagraph_mode": "FULL_DECODE_ONLY",
+        },
+    },
+    "opt_v2": {
+        "description": "P no cudagraph + D more KV space (0.95 util)",
+        "prefill": {
+            "max_num_seqs": 16,
+            "max_num_batched_tokens": 4096,
+            "gpu_memory_utilization": 0.88,
+            "cudagraph_mode": "NONE",
+        },
+        "decode": {
+            "max_num_seqs": 64,
+            "max_num_batched_tokens": 8192,
+            "gpu_memory_utilization": 0.95,
+            "cudagraph_mode": "FULL_DECODE_ONLY",
+        },
+    },
+    "opt_v3": {
+        "description": "Large blocks (256) + prefix caching ON",
+        "prefill": {
+            "max_num_seqs": 16,
+            "max_num_batched_tokens": 4096,
+            "gpu_memory_utilization": 0.88,
+            "cudagraph_mode": "NONE",
+            "block_size": 256,
+            "prefix_caching": True,
+        },
+        "decode": {
+            "max_num_seqs": 64,
+            "max_num_batched_tokens": 8192,
+            "gpu_memory_utilization": 0.95,
+            "cudagraph_mode": "FULL_DECODE_ONLY",
+            "block_size": 256,
+            "prefix_caching": True,
+        },
+    },
+}
+
 # ── Common kv_connector_extra_config ───────────────────────────────────────
 # DeepSeek V4 on Ascend: tp=8, dp=1 (8 NPUs per role)
 KV_EXTRA = {
@@ -167,34 +238,46 @@ def build_kv_config(role: str, rank: int) -> str:
     return json.dumps(cfg, separators=(",", ":"))
 
 
-def build_args(prefill: bool, port: int, mtp: bool = False) -> list:
-    """Build CLI args for vllm serve."""
+def build_args(prefill: bool, port: int, mtp: bool = False, profile: str = "baseline") -> list:
+    """Build CLI args for vllm serve, with optional PD optimization profile."""
     role = "kv_producer" if prefill else "kv_consumer"
     rank = 0 if prefill else 1
+    role_key = "prefill" if prefill else "decode"
+    # Load profile overrides (fallback to baseline if unknown)
+    prof = PD_PROFILES.get(profile, PD_PROFILES["baseline"])
+    p = prof[role_key]
+    
+    # Block size: profile override or default 128
+    block_size = p.get("block_size", 128)
+    
     args = [
         MODEL,
         "--host", "0.0.0.0", "--port", str(port),
         "--max-model-len", "133120",
-        "--max-num-batched-tokens", "8192",
+        "--max-num-batched-tokens", str(p["max_num_batched_tokens"]),
         "--served-model-name", "dsv4",
-        "--gpu-memory-utilization", "0.9",
-        "--max-num-seqs", "64",
+        "--gpu-memory-utilization", str(p["gpu_memory_utilization"]),
+        "--max-num-seqs", str(p["max_num_seqs"]),
         "--data-parallel-size", "1",
         "--data-parallel-address", "localhost",
         "--data-parallel-rpc-port", "9100",
         "--tensor-parallel-size", "8",
         "--enable-expert-parallel",
         "--quantization", "ascend",
-        "--block-size", "128",
+        "--block-size", str(block_size),
     ]
-    # MTP speculative decoding (enforce_eager avoids torch.compile issues)
+    # Prefix caching: off by default, opt-in via profile
+    if p.get("prefix_caching"):
+        args.append("--enable-prefix-caching")
+    # MTP speculative decoding (enforce_eager avoids torch.compile issues on Ascend)
     if mtp:
         args.extend([
             "--speculative-config",
             '{"method":"mtp","num_speculative_tokens":1,"enforce_eager":true}',
         ])
     args.extend([
-        "--compilation-config", '{"cudagraph_mode":"FULL_DECODE_ONLY"}',
+        "--compilation-config",
+        json.dumps({"cudagraph_mode": p["cudagraph_mode"]}, separators=(",", ":")),
         "--kv-transfer-config", build_kv_config(role, rank),
         "--additional-config", ADDITIONAL_CONFIG,
         "--tokenizer-mode", "deepseek_v4",
@@ -255,13 +338,18 @@ def serve_mode():
 # ═══════════════════════════════════════════════════════════════════════════
 # Orchestrator mode (--serial)
 # ═══════════════════════════════════════════════════════════════════════════
-def orchestrator_mode(mtp=False):
+def orchestrator_mode(mtp=False, profile="baseline"):
     """Kill previous, generate scripts, start decode then prefill via tmux."""
-    suffix = "_mtp" if mtp else "_v2"
+    suffix = f"_{profile}" if profile != "baseline" else ("_mtp" if mtp else "_v2")
     tag = "MTP ON" if mtp else "v2"
+    prof_cfg = PD_PROFILES.get(profile, PD_PROFILES["baseline"])
     print("=" * 60)
     print(f"PD Separation {tag}: Prefill(0-7) + Decode(8-15)")
-    print("Mode: SERIAL (decode first, then prefill)")
+    print(f"Profile: {profile} — {prof_cfg.get('description', 'no description')}")
+    print(f"  P: max_seqs={prof_cfg['prefill']['max_num_seqs']}, batched={prof_cfg['prefill']['max_num_batched_tokens']}, "
+          f"gpu_util={prof_cfg['prefill']['gpu_memory_utilization']}, cudagraph={prof_cfg['prefill']['cudagraph_mode']}")
+    print(f"  D: max_seqs={prof_cfg['decode']['max_num_seqs']}, batched={prof_cfg['decode']['max_num_batched_tokens']}, "
+          f"gpu_util={prof_cfg['decode']['gpu_memory_utilization']}, cudagraph={prof_cfg['decode']['cudagraph_mode']}")
     print("=" * 60)
 
     # Cleanup
@@ -270,8 +358,8 @@ def orchestrator_mode(mtp=False):
     os.makedirs(TMP, exist_ok=True)
 
     # Build args
-    decode_args = build_args(prefill=False, port=8001, mtp=mtp)
-    prefill_args = build_args(prefill=True, port=8000, mtp=mtp)
+    decode_args = build_args(prefill=False, port=8001, mtp=mtp, profile=profile)
+    prefill_args = build_args(prefill=True, port=8000, mtp=mtp, profile=profile)
 
     # Write arg files
     decode_args_file = f"{TMP}/pd_decode{suffix.replace('v2','')}args.json"
@@ -354,15 +442,20 @@ def main():
                         help="Orchestrator: start decode then prefill via tmux")
     parser.add_argument("--mtp", action="store_true",
                         help="Enable MTP speculative decoding (num_speculative_tokens=1)")
+    parser.add_argument("--profile", default="baseline",
+                        choices=list(PD_PROFILES.keys()),
+                        help="PD optimization profile (default: baseline)")
     ns = parser.parse_args()
 
     if os.environ.get("_PD_ARGS_FILE"):
         serve_mode()
     elif ns.serial:
-        orchestrator_mode(mtp=ns.mtp)
+        orchestrator_mode(mtp=ns.mtp, profile=ns.profile)
     else:
-        print("Usage: --serial (orchestrator) or set _PD_ARGS_FILE (serve mode)")
-        print("  --serial --mtp  (orchestrator with MTP speculative decoding)")
+        print("Usage:")
+        print("  python3 start_pd_mooncake.py --serial --mtp [--profile PROFILE]")
+        print(f"  Profiles: {', '.join(PD_PROFILES.keys())}")
+        print("  Or set _PD_ARGS_FILE for serve mode")
         sys.exit(1)
 
 
