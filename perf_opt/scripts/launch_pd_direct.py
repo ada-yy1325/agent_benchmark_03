@@ -84,12 +84,25 @@ KV_EXTRA = {
 
 PD_PROFILES = {
     "baseline": {
-        "prefill": {"max_num_seqs": 64, "max_num_batched_tokens": 16384, "gpu_memory_utilization": 0.9, "cudagraph_mode": "FULL_DECODE_ONLY"},
-        "decode":  {"max_num_seqs": 64, "max_num_batched_tokens": 16384, "gpu_memory_utilization": 0.9, "cudagraph_mode": "FULL_DECODE_ONLY"},
+        "prefill": {"max_num_seqs": 64, "max_num_batched_tokens": 16384, "gpu_memory_utilization": 0.9, "cudagraph_mode": "FULL_DECODE_ONLY", "block_size": 128},
+        "decode":  {"max_num_seqs": 64, "max_num_batched_tokens": 16384, "gpu_memory_utilization": 0.9, "cudagraph_mode": "FULL_DECODE_ONLY", "block_size": 128},
     },
     "opt_v1": {
-        "prefill": {"max_num_seqs": 16, "max_num_batched_tokens": 8192, "gpu_memory_utilization": 0.9, "cudagraph_mode": "FULL_DECODE_ONLY"},
-        "decode":  {"max_num_seqs": 64, "max_num_batched_tokens": 8192, "gpu_memory_utilization": 0.9, "cudagraph_mode": "FULL_DECODE_ONLY"},
+        "prefill": {"max_num_seqs": 16, "max_num_batched_tokens": 8192, "gpu_memory_utilization": 0.9, "cudagraph_mode": "FULL_DECODE_ONLY", "block_size": 128},
+        "decode":  {"max_num_seqs": 64, "max_num_batched_tokens": 8192, "gpu_memory_utilization": 0.9, "cudagraph_mode": "FULL_DECODE_ONLY", "block_size": 128},
+    },
+    # ── opt_v2: Reference-inspired conservative batching ──
+    # P cudagraph NONE (saves memory/compile), D cudagraph FULL_DECODE_ONLY
+    # Small batched_tokens (~4K) to reduce per-batch latency
+    # D gets 0.95 GPU memory for more KV cache
+    "opt_v2": {
+        "prefill": {"max_num_seqs": 32, "max_num_batched_tokens": 4096, "gpu_memory_utilization": 0.9, "cudagraph_mode": "NONE", "block_size": 128},
+        "decode":  {"max_num_seqs": 64, "max_num_batched_tokens": 4096, "gpu_memory_utilization": 0.95, "cudagraph_mode": "FULL_DECODE_ONLY", "block_size": 128},
+    },
+    # ── opt_v3: Larger block size (640 like reference) + conservative batching ──
+    "opt_v3": {
+        "prefill": {"max_num_seqs": 32, "max_num_batched_tokens": 4096, "gpu_memory_utilization": 0.9, "cudagraph_mode": "NONE", "block_size": 640},
+        "decode":  {"max_num_seqs": 64, "max_num_batched_tokens": 4096, "gpu_memory_utilization": 0.95, "cudagraph_mode": "FULL_DECODE_ONLY", "block_size": 640},
     },
 }
 PD_PROFILE = PD_PROFILES["baseline"]  # default, overridden by --profile
@@ -121,7 +134,7 @@ def build_args(prefill: bool, port: int) -> list:
         "--data-parallel-rpc-port", "9100",
         "--enable-expert-parallel",
         "--quantization", "ascend",
-        "--block-size", "128",
+        "--block-size", str(p.get("block_size", 128)),
         "--speculative-config",
         json.dumps({"method": "mtp", "num_speculative_tokens": 1, "enforce_eager": True}, separators=(",", ":")),
         "--compilation-config",
