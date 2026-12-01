@@ -14,6 +14,68 @@ Reconstructed 2026-11-06, MC_ENV restored 2026-11-06 from engine binary analysis
 """
 import argparse, json, os, sys, time
 
+# ── Patch for Ascend NPU compilation compatibility ─────────────────────────
+def apply_patch():
+    """Patch piecewise_backend.py and autograd_cache.py for Ascend NPU."""
+    import glob
+    patched = False
+    
+    # 1. Patch piecewise_backend.py: bundled_autograd_cache True→False
+    be_file = "/opt/mamba/lib/python3.13/site-packages/vllm/compilation/piecewise_backend.py"
+    be_bak = be_file + ".bak"
+    if not os.path.exists(be_bak):
+        os.system(f"cp {be_file} {be_bak}")
+        print("[patch] Backup: piecewise_backend.py.bak")
+    
+    with open(be_file, "r") as f:
+        be_content = f.read()
+    if 'bundled_autograd_cache", True)' in be_content:
+        be_content = be_content.replace(
+            'torch._functorch.config.patch("bundled_autograd_cache", True)',
+            'torch._functorch.config.patch("bundled_autograd_cache", False)',
+        )
+        with open(be_file, "w") as f:
+            f.write(be_content)
+        patched = True
+        print("[patch] piecewise_backend.py: True→False")
+    
+    # Delete .pyc cache
+    for pyc in glob.glob(be_file.replace(".py", "*.pyc").replace("/piecewise_backend", "/__pycache__/piecewise_backend")):
+        os.remove(pyc)
+        print(f"[patch] Deleted .pyc: {pyc}")
+    
+    # 2. Patch autograd_cache.py: should_bundle_autograd_cache → always False
+    ac_file = "/opt/mamba/lib/python3.13/site-packages/torch/_functorch/_aot_autograd/autograd_cache.py"
+    ac_bak = ac_file + ".bak"
+    if not os.path.exists(ac_bak):
+        os.system(f"cp {ac_file} {ac_bak}")
+        print("[patch] Backup: autograd_cache.py.bak")
+    
+    with open(ac_file, "r") as f:
+        ac_content = f.read()
+    
+    old_func = 'def should_bundle_autograd_cache() -> bool:\n    return config.bundled_autograd_cache or torch._dynamo.config.caching_precompile'
+    new_func = 'def should_bundle_autograd_cache() -> bool:\n    # Patched for Ascend NPU: raw GraphModule, not OutputCode-wrapped\n    return False'
+    
+    if old_func in ac_content:
+        ac_content = ac_content.replace(old_func, new_func)
+        with open(ac_file, "w") as f:
+            f.write(ac_content)
+        patched = True
+        print("[patch] autograd_cache.py: should_bundle→False")
+    else:
+        print("[patch] autograd_cache.py: already patched or pattern not found")
+    
+    # Delete .pyc cache
+    for pyc in glob.glob(ac_file.replace(".py", "*.pyc").replace("/autograd_cache", "/__pycache__/autograd_cache")):
+        os.remove(pyc)
+        print(f"[patch] Deleted .pyc: {pyc}")
+    
+    if patched:
+        print("[patch] ✅ Applied. Workers will recompile from patched sources.")
+    return patched
+# ── End patch ─────────────────────────────────────────────────────────────
+
 PROJECT = "/inspire/sj-ssd3/project/project-public/s26068/agent_benchmark_test"
 MODEL = f"{PROJECT}/models/DeepSeek-V4-Flash-w8a8-npu16"
 SCRIPTS = f"{PROJECT}/perf_opt/scripts"
@@ -277,7 +339,7 @@ def build_args(prefill: bool, port: int, mtp: bool = False, profile: str = "base
         ])
     args.extend([
         "--compilation-config",
-        json.dumps({"cudagraph_mode": p["cudagraph_mode"], "mode": 0}, separators=(",", ":")),
+        json.dumps({"cudagraph_mode": p["cudagraph_mode"]}, separators=(",", ":")),
         "--kv-transfer-config", build_kv_config(role, rank),
         "--additional-config", ADDITIONAL_CONFIG,
         "--tokenizer-mode", "deepseek_v4",
@@ -323,6 +385,7 @@ def generate_shell_script(name, devices, args_file, logfile):
 def serve_mode():
     """Read args from _PD_ARGS_FILE and launch vllm API server."""
     import subprocess as sp
+    apply_patch()  # Patch for Ascend NPU compilation
     args_file = os.environ.get("_PD_ARGS_FILE", "")
     if not args_file:
         print("[serve] ERROR: _PD_ARGS_FILE not set", file=sys.stderr)
