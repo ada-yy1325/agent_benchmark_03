@@ -132,7 +132,7 @@ MC_ENV = {
 # ── Common additional-config JSON ──────────────────────────────────────────
 ADDITIONAL_CONFIG = json.dumps({
     "ascend_compilation_config": {
-        "enable_npugraph_ex": True,
+        "enable_npugraph_ex": False,
         "enable_static_kernel": False,
     },
     "enable_cpu_binding": True,
