@@ -1,41 +1,67 @@
 #!/usr/bin/env python3
-"""Fix piecewise_backend.py and build the torch compile cache.
+"""Fix compilation cache issues on Ascend NPU and build the torch compile cache.
 
-Root cause: piecewise_backend.py:223 forces bundled_autograd_cache=True,
-but Ascend NPU compilation returns raw GraphModule, not OutputCode-wrapped.
-This causes AssertionError in autograd_cache.unwrap_output_code.
+Root cause: autograd_cache.unwrap_output_code expects OutputCode wrapping,
+but Ascend NPU compilation returns raw GraphModule.
 
-Fix: patch piecewise_backend.py to use False, then run vllm serve to build cache.
+Fix: patch autograd_cache.py to accept GraphModule in unwrap_output_code,
+     and piecewise_backend.py to set bundled_autograd_cache=False.
 """
-import os, sys, subprocess, json, time
+import os, sys, subprocess, json, time, glob
 
 # ── 1. Patch piecewise_backend.py ──
-BACKEND_FILE = "/opt/mamba/lib/python3.13/site-packages/vllm/compilation/piecewise_backend.py"
-with open(BACKEND_FILE, "r") as f:
-    original = f.read()
-    count = original.count('torch._functorch.config.patch("bundled_autograd_cache", True)')
+BE_FILE = "/opt/mamba/lib/python3.13/site-packages/vllm/compilation/piecewise_backend.py"
+with open(BE_FILE, "r") as f:
+    be_orig = f.read()
+be_bak = BE_FILE + ".bak"
+if not os.path.exists(be_bak):
+    os.system(f"cp {BE_FILE} {be_bak}")
+    print("[patch] Backup: piecewise_backend.py.bak", flush=True)
 
-backup = BACKEND_FILE + ".bak"
-if not os.path.exists(backup):
-    os.system(f"cp {BACKEND_FILE} {backup}")
-    print(f"[patch] Backup saved: {backup}", flush=True)
-
-patched = original.replace(
+be_patched = be_orig.replace(
     'torch._functorch.config.patch("bundled_autograd_cache", True)',
     'torch._functorch.config.patch("bundled_autograd_cache", False)',
 )
-with open(BACKEND_FILE, "w") as f:
-    f.write(patched)
-print(f"[patch] Replaced {count} occurrence(s) in piecewise_backend.py", flush=True)
+with open(BE_FILE, "w") as f:
+    f.write(be_patched)
+print(f"[patch] piecewise_backend.py: True→False done", flush=True)
 
-# CRITICAL: delete .pyc cache so workers recompile from patched .py
-pyc_dir = "/opt/mamba/lib/python3.13/site-packages/vllm/compilation/__pycache__"
-import glob
-for pyc in glob.glob(os.path.join(pyc_dir, "piecewise_backend*.pyc")):
+# Delete .pyc
+for pyc in glob.glob("/opt/mamba/lib/python3.13/site-packages/vllm/compilation/__pycache__/piecewise_backend*.pyc"):
     os.remove(pyc)
     print(f"[patch] Deleted .pyc: {pyc}", flush=True)
 
-# ── 2. Environment ──
+# ── 2. Patch autograd_cache.py ──
+AC_FILE = "/opt/mamba/lib/python3.13/site-packages/torch/_functorch/_aot_autograd/autograd_cache.py"
+with open(AC_FILE, "r") as f:
+    ac_orig = f.read()
+ac_bak = AC_FILE + ".bak"
+if not os.path.exists(ac_bak):
+    os.system(f"cp {AC_FILE} {ac_bak}")
+    print("[patch] Backup: autograd_cache.py.bak", flush=True)
+
+# Replace the unwrap_output_code to accept GraphModule
+old_unwrap = """                if not isinstance(obj, OutputCode):
+                    raise AssertionError(f"expected OutputCode, got {type(obj)}")"""
+new_unwrap = """                from torch.fx import GraphModule as _GM
+                if isinstance(obj, _GM):
+                    # Ascend NPU returns GraphModule instead of OutputCode-wrap
+                    obj = OutputCode(obj, obj.graph, None)
+                elif not isinstance(obj, OutputCode):
+                    raise AssertionError(f"expected OutputCode, got {type(obj)}")"""
+
+ac_patched = ac_orig.replace(old_unwrap, new_unwrap)
+count = ac_orig.count(old_unwrap)
+with open(AC_FILE, "w") as f:
+    f.write(ac_patched)
+print(f"[patch] autograd_cache.py: {count} unwrap_output_code patched", flush=True)
+
+# Delete .pyc
+for pyc in glob.glob("/opt/mamba/lib/python3.13/site-packages/torch/_functorch/_aot_autograd/__pycache__/autograd_cache*.pyc"):
+    os.remove(pyc)
+    print(f"[patch] Deleted .pyc: {pyc}", flush=True)
+
+# ── 3. Environment ──
 os.environ["ASCEND_RT_VISIBLE_DEVICES"] = "0,1,2,3,4,5,6,7"
 os.environ["PYTORCH_NPU_ALLOC_CONF"] = "expandable_segments:True"
 os.environ["HCCL_BUFFSIZE"] = "1024"
@@ -45,17 +71,6 @@ os.environ["VLLM_ASCEND_ENABLE_FLASHCOMM1"] = "1"
 os.environ["OMP_NUM_THREADS"] = "10"
 os.environ["HCCL_INTRA_ROCE_ENABLE"] = "1"
 os.environ["ASCEND_BUFFER_POOL"] = "4:8"
-
-# Also set TorchDynamo level patch as belt-and-suspenders
-import torch._functorch._aot_autograd.autograd_cache as _ac
-_orig_bundle = _ac.should_bundle_autograd_cache
-def _patched_bundle():
-    result = _orig_bundle()
-    if result:
-        print("[patch] should_bundle still True, forcing False", flush=True)
-    return False
-_ac.should_bundle_autograd_cache = _patched_bundle
-print("[patch] should_bundle_autograd_cache monkey-patched", flush=True)
 
 MODEL = "/inspire/sj-ssd3/project/project-public/s26068/agent_benchmark_test/models/DeepSeek-V4-Flash-w8a8-npu16"
 
@@ -86,7 +101,7 @@ cmd = [
     "--additional-config", additional,
 ]
 
-print(f"\n[build] Starting vllm serve with FULL_DECODE_ONLY + patch...", flush=True)
+print(f"\n[build] Starting vllm serve with FULL_DECODE_ONLY + patches...", flush=True)
 print(f"[build] cc: {cc}", flush=True)
 sys.stdout.flush()
 
@@ -132,7 +147,3 @@ finally:
                 print(f"[build] Cache entry: {entry}", flush=True)
     else:
         print("[build] No cache directory found!", flush=True)
-
-    # Check for AssertionErrors
-    error_count = original.count("expected OutputCode")  # won't work
-    print(f"\n[build] To verify: check that no 'expected OutputCode' appears above", flush=True)
