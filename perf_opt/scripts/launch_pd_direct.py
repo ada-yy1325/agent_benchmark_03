@@ -82,10 +82,17 @@ KV_EXTRA = {
     "decode":  {"dp_size": 1, "tp_size": 8},
 }
 
-PD_PROFILE = {
-    "prefill": {"max_num_seqs": 16, "max_num_batched_tokens": 8192, "gpu_memory_utilization": 0.9, "cudagraph_mode": "FULL_DECODE_ONLY"},
-    "decode":  {"max_num_seqs": 64, "max_num_batched_tokens": 8192, "gpu_memory_utilization": 0.9, "cudagraph_mode": "FULL_DECODE_ONLY"},
+PD_PROFILES = {
+    "baseline": {
+        "prefill": {"max_num_seqs": 64, "max_num_batched_tokens": 16384, "gpu_memory_utilization": 0.9, "cudagraph_mode": "FULL_DECODE_ONLY"},
+        "decode":  {"max_num_seqs": 64, "max_num_batched_tokens": 16384, "gpu_memory_utilization": 0.9, "cudagraph_mode": "FULL_DECODE_ONLY"},
+    },
+    "opt_v1": {
+        "prefill": {"max_num_seqs": 16, "max_num_batched_tokens": 8192, "gpu_memory_utilization": 0.9, "cudagraph_mode": "FULL_DECODE_ONLY"},
+        "decode":  {"max_num_seqs": 64, "max_num_batched_tokens": 8192, "gpu_memory_utilization": 0.9, "cudagraph_mode": "FULL_DECODE_ONLY"},
+    },
 }
+PD_PROFILE = PD_PROFILES["baseline"]  # default, overridden by --profile
 
 def build_args(prefill: bool, port: int) -> list:
     role = "kv_producer" if prefill else "kv_consumer"
@@ -109,6 +116,9 @@ def build_args(prefill: bool, port: int) -> list:
         "--gpu-memory-utilization", str(p["gpu_memory_utilization"]),
         "--max-num-seqs", str(p["max_num_seqs"]),
         "--tensor-parallel-size", "8",
+        "--data-parallel-size", "1",
+        "--data-parallel-address", "localhost",
+        "--data-parallel-rpc-port", "9100",
         "--enable-expert-parallel",
         "--quantization", "ascend",
         "--block-size", "128",
@@ -166,10 +176,17 @@ def wait_health(port, timeout=1800):
     return False
 
 if __name__ == "__main__":
+    import argparse as ap
+    parser = ap.ArgumentParser(description="PD Direct Launcher")
+    parser.add_argument("--profile", default="baseline", choices=list(PD_PROFILES.keys()),
+                        help="PD optimization profile")
+    args_p = parser.parse_args()
+    PD_PROFILE.update(PD_PROFILES[args_p.profile])
+    
     os.makedirs(TMP, exist_ok=True)
     apply_patch()
     print("\n" + "="*60, flush=True)
-    print("PD opt_v1 with MTP - Direct launch", flush=True)
+    print(f"PD {args_p.profile} with MTP - Direct launch", flush=True)
     print("="*60, flush=True)
     for f in glob.glob(f"{TMP}/decode*direct.log") + glob.glob(f"{TMP}/prefill*direct.log"):
         try: os.remove(f)
