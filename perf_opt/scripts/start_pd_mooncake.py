@@ -277,7 +277,7 @@ def build_args(prefill: bool, port: int, mtp: bool = False, profile: str = "base
         ])
     args.extend([
         "--compilation-config",
-        json.dumps({"cudagraph_mode": p["cudagraph_mode"]}, separators=(",", ":")),
+        json.dumps({"cudagraph_mode": p["cudagraph_mode"], "mode": 0}, separators=(",", ":")),
         "--kv-transfer-config", build_kv_config(role, rank),
         "--additional-config", ADDITIONAL_CONFIG,
         "--tokenizer-mode", "deepseek_v4",
