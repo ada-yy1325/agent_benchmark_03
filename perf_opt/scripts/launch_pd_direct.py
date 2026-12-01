@@ -91,18 +91,22 @@ PD_PROFILES = {
         "prefill": {"max_num_seqs": 16, "max_num_batched_tokens": 8192, "gpu_memory_utilization": 0.9, "cudagraph_mode": "FULL_DECODE_ONLY", "block_size": 128},
         "decode":  {"max_num_seqs": 64, "max_num_batched_tokens": 8192, "gpu_memory_utilization": 0.9, "cudagraph_mode": "FULL_DECODE_ONLY", "block_size": 128},
     },
-    # ── opt_v2: Reference-inspired conservative batching ──
-    # P cudagraph NONE (saves memory/compile), D cudagraph FULL_DECODE_ONLY
-    # Small batched_tokens (~4K) to reduce per-batch latency
-    # D gets 0.95 GPU memory for more KV cache
+    # ── opt_v2: Larger block size (256) to reduce KV transfer fragmentation ──
+    # Higher block_size = fewer blocks per sequence, less Mooncake transfer overhead
     "opt_v2": {
-        "prefill": {"max_num_seqs": 32, "max_num_batched_tokens": 4096, "gpu_memory_utilization": 0.9, "cudagraph_mode": "NONE", "block_size": 128},
-        "decode":  {"max_num_seqs": 64, "max_num_batched_tokens": 4096, "gpu_memory_utilization": 0.92, "cudagraph_mode": "FULL_DECODE_ONLY", "block_size": 128},
+        "prefill": {"max_num_seqs": 64, "max_num_batched_tokens": 16384, "gpu_memory_utilization": 0.9, "cudagraph_mode": "FULL_DECODE_ONLY", "block_size": 256},
+        "decode":  {"max_num_seqs": 64, "max_num_batched_tokens": 16384, "gpu_memory_utilization": 0.92, "cudagraph_mode": "FULL_DECODE_ONLY", "block_size": 256},
     },
-    # ── opt_v3: Larger block size (640 like reference) + conservative batching ──
+    # ── opt_v3: Reference block size 640 + D memory 0.92 ──
     "opt_v3": {
-        "prefill": {"max_num_seqs": 32, "max_num_batched_tokens": 4096, "gpu_memory_utilization": 0.9, "cudagraph_mode": "NONE", "block_size": 640},
-        "decode":  {"max_num_seqs": 64, "max_num_batched_tokens": 4096, "gpu_memory_utilization": 0.92, "cudagraph_mode": "FULL_DECODE_ONLY", "block_size": 640},
+        "prefill": {"max_num_seqs": 64, "max_num_batched_tokens": 16384, "gpu_memory_utilization": 0.9, "cudagraph_mode": "FULL_DECODE_ONLY", "block_size": 640},
+        "decode":  {"max_num_seqs": 64, "max_num_batched_tokens": 16384, "gpu_memory_utilization": 0.92, "cudagraph_mode": "FULL_DECODE_ONLY", "block_size": 640},
+    },
+    # ── opt_v4: FlashComm1 asymmetry (P on, D off for more KV memory) ──
+    # Reference uses SP=ON on P but OFF on D to save KV cache memory
+    "opt_v4": {
+        "prefill": {"max_num_seqs": 64, "max_num_batched_tokens": 16384, "gpu_memory_utilization": 0.9, "cudagraph_mode": "FULL_DECODE_ONLY", "block_size": 128, "flashcomm": "1"},
+        "decode":  {"max_num_seqs": 64, "max_num_batched_tokens": 16384, "gpu_memory_utilization": 0.92, "cudagraph_mode": "FULL_DECODE_ONLY", "block_size": 128, "flashcomm": "0"},
     },
 }
 PD_PROFILE = PD_PROFILES["baseline"]  # default, overridden by --profile
@@ -155,7 +159,8 @@ def launch_vllm(name, devices, port, prefill, logfile):
     env["HCCL_BUFFSIZE"] = "1024"
     env["TASK_QUEUE_ENABLE"] = "1"
     env["HCCL_OP_EXPANSION_MODE"] = "AIV"
-    env["VLLM_ASCEND_ENABLE_FLASHCOMM1"] = "1"
+    p = PD_PROFILE["prefill" if prefill else "decode"]
+    env["VLLM_ASCEND_ENABLE_FLASHCOMM1"] = p.get("flashcomm", "1")
     env["OMP_NUM_THREADS"] = "10"
     env["OMP_PROC_BIND"] = "false"
     env["HCCL_INTRA_ROCE_ENABLE"] = "1"
