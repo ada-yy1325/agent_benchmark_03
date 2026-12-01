@@ -28,6 +28,13 @@ with open(BACKEND_FILE, "w") as f:
     f.write(patched)
 print(f"[patch] Replaced {count} occurrence(s) in piecewise_backend.py", flush=True)
 
+# CRITICAL: delete .pyc cache so workers recompile from patched .py
+pyc_dir = "/opt/mamba/lib/python3.13/site-packages/vllm/compilation/__pycache__"
+import glob
+for pyc in glob.glob(os.path.join(pyc_dir, "piecewise_backend*.pyc")):
+    os.remove(pyc)
+    print(f"[patch] Deleted .pyc: {pyc}", flush=True)
+
 # ── 2. Environment ──
 os.environ["ASCEND_RT_VISIBLE_DEVICES"] = "0,1,2,3,4,5,6,7"
 os.environ["PYTORCH_NPU_ALLOC_CONF"] = "expandable_segments:True"
@@ -106,11 +113,6 @@ finally:
         p.wait()
     elapsed = time.time() - start
     print(f"\n[build] Done: {elapsed:.0f}s, {line_count} lines, rc={p.returncode}", flush=True)
-
-    # Restore original file
-    if os.path.exists(backup):
-        os.system(f"cp {backup} {BACKEND_FILE}")
-        print("[patch] Restored original piecewise_backend.py", flush=True)
 
     # Check cache
     cache_dir = "/root/.cache/vllm/torch_compile_cache/"
