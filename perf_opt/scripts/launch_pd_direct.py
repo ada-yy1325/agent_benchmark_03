@@ -97,12 +97,12 @@ PD_PROFILES = {
     # D gets 0.95 GPU memory for more KV cache
     "opt_v2": {
         "prefill": {"max_num_seqs": 32, "max_num_batched_tokens": 4096, "gpu_memory_utilization": 0.9, "cudagraph_mode": "NONE", "block_size": 128},
-        "decode":  {"max_num_seqs": 64, "max_num_batched_tokens": 4096, "gpu_memory_utilization": 0.95, "cudagraph_mode": "FULL_DECODE_ONLY", "block_size": 128},
+        "decode":  {"max_num_seqs": 64, "max_num_batched_tokens": 4096, "gpu_memory_utilization": 0.92, "cudagraph_mode": "FULL_DECODE_ONLY", "block_size": 128},
     },
     # ── opt_v3: Larger block size (640 like reference) + conservative batching ──
     "opt_v3": {
         "prefill": {"max_num_seqs": 32, "max_num_batched_tokens": 4096, "gpu_memory_utilization": 0.9, "cudagraph_mode": "NONE", "block_size": 640},
-        "decode":  {"max_num_seqs": 64, "max_num_batched_tokens": 4096, "gpu_memory_utilization": 0.95, "cudagraph_mode": "FULL_DECODE_ONLY", "block_size": 640},
+        "decode":  {"max_num_seqs": 64, "max_num_batched_tokens": 4096, "gpu_memory_utilization": 0.92, "cudagraph_mode": "FULL_DECODE_ONLY", "block_size": 640},
     },
 }
 PD_PROFILE = PD_PROFILES["baseline"]  # default, overridden by --profile
