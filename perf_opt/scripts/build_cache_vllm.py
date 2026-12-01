@@ -32,6 +32,9 @@ for pyc in glob.glob("/opt/mamba/lib/python3.13/site-packages/vllm/compilation/_
     print(f"[patch] Deleted .pyc: {pyc}", flush=True)
 
 # ── 2. Patch autograd_cache.py ──
+# Strategy: force should_bundle_autograd_cache() to always return False.
+# This avoids the OutputCode unwrap issue entirely on Ascend NPU.
+
 AC_FILE = "/opt/mamba/lib/python3.13/site-packages/torch/_functorch/_aot_autograd/autograd_cache.py"
 with open(AC_FILE, "r") as f:
     ac_orig = f.read()
@@ -40,21 +43,32 @@ if not os.path.exists(ac_bak):
     os.system(f"cp {AC_FILE} {ac_bak}")
     print("[patch] Backup: autograd_cache.py.bak", flush=True)
 
-# Replace the unwrap_output_code to accept GraphModule
-old_unwrap = """                if not isinstance(obj, OutputCode):
-                    raise AssertionError(f"expected OutputCode, got {type(obj)}")"""
-new_unwrap = """                from torch.fx import GraphModule as _GM
-                if isinstance(obj, _GM):
-                    # Ascend NPU returns GraphModule instead of OutputCode-wrap
-                    obj = OutputCode(obj, obj.graph, None)
-                elif not isinstance(obj, OutputCode):
-                    raise AssertionError(f"expected OutputCode, got {type(obj)}")"""
+# Find the should_bundle_autograd_cache function and patch it
+old_func = """def should_bundle_autograd_cache() -> bool:
+    return config.bundled_autograd_cache or torch._dynamo.config.caching_precompile"""
 
-ac_patched = ac_orig.replace(old_unwrap, new_unwrap)
-count = ac_orig.count(old_unwrap)
+new_func = """def should_bundle_autograd_cache() -> bool:
+    # Patched: Ascend NPU returns raw GraphModule, not OutputCode-wrapped,
+    # so bundling causes AssertionError in unwrap_output_code.
+    # Always return False to skip the bundle path.
+    return False"""
+
+ac_patched = ac_orig.replace(old_func, new_func)
+count = ac_orig.count(old_func)
+if count == 0:
+    # Try alternative: could be slightly different formatting
+    print("[patch] WARNING: should_bundle_autograd_cache pattern not found in autograd_cache.py!", flush=True)
+    # Fallback: search for the function definition
+    import re
+    match = re.search(r'def should_bundle_autograd_cache.*?return .*?\n', ac_orig, re.DOTALL)
+    if match:
+        ac_patched = ac_orig[:match.start()] + new_func + "\n" + ac_orig[match.end():]
+        count = 1
+        print("[patch] Fallback: patched via regex", flush=True)
+
 with open(AC_FILE, "w") as f:
     f.write(ac_patched)
-print(f"[patch] autograd_cache.py: {count} unwrap_output_code patched", flush=True)
+print(f"[patch] autograd_cache.py: {count} should_bundle patched→False", flush=True)
 
 # Delete .pyc
 for pyc in glob.glob("/opt/mamba/lib/python3.13/site-packages/torch/_functorch/_aot_autograd/__pycache__/autograd_cache*.pyc"):
