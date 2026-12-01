@@ -42,40 +42,50 @@ cmd = [
     "--additional-config", additional,
 ]
 
-print(f"Building compile cache with mode=1, cudagraph=NONE...")
-print(f"compilation-config: {cc}")
-sys.stdout.flush()
+print(f"Building compile cache with mode=1, cudagraph=NONE...", flush=True)
+print(f"compilation-config: {cc}", flush=True)
+print(f"additional-config: {additional}", flush=True)
+print(f"Command: vllm serve {' '.join(cmd[2:8])}...", flush=True)
 
 p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                      text=True, bufsize=1)
 start = time.time()
-last_line = ""
+line_count = 0
 try:
     for line in p.stdout:
-        last_line = line.rstrip()
+        line_count += 1
         elapsed = time.time() - start
+        # Print every line for debugging
+        print(line, end="", flush=True)
         if "Uvicorn running" in line or "Application startup complete" in line:
-            print(f"\n[BUILD] Server started in {elapsed:.0f}s")
+            print(f"\n[BUILD] SUCCESS: Server started in {elapsed:.0f}s, {line_count} lines", flush=True)
+            # Keep running for a few seconds to let caching complete
+            time.sleep(10)
             break
         if elapsed > 600:
-            print(f"\n[BUILD] Timeout after {elapsed:.0f}s. Last: {last_line[:200]}")
+            print(f"\n[BUILD] TIMEOUT after {elapsed:.0f}s, {line_count} lines", flush=True)
             break
-        if int(elapsed) % 30 == 0 and int(elapsed) > 0:
-            print(f"[{elapsed:.0f}s] {last_line[:150]}")
+except Exception as e:
+    print(f"\n[BUILD] Exception reading output: {e}", flush=True)
 finally:
-    p.terminate()
-    p.wait()
+    rc = p.poll()
+    if rc is None:
+        p.terminate()
+        p.wait()
     elapsed = time.time() - start
-    print(f"\n[BUILD] Done after {elapsed:.0f}s.")
+    print(f"\n[BUILD] Done after {elapsed:.0f}s, {line_count} lines, returncode={p.returncode}", flush=True)
     cache_dir = "/root/.cache/vllm/torch_compile_cache/"
     if os.path.isdir(cache_dir):
         total_files = 0
         for root, dirs, files in os.walk(cache_dir):
             total_files += len(files)
             if total_files > 100:
-                print(f"[BUILD] Cache: {total_files}+ files (truncated)")
+                print(f"[BUILD] Cache: {total_files}+ files (truncated)", flush=True)
                 break
         else:
-            print(f"[BUILD] Cache: {total_files} files")
+            print(f"[BUILD] Cache: {total_files} files", flush=True)
+        # Show hash dirs
+        for entry in sorted(os.listdir(cache_dir)):
+            print(f"[BUILD]   hash: {entry}", flush=True)
     else:
-        print("[BUILD] No cache directory found!")
+        print("[BUILD] No cache directory found!", flush=True)
