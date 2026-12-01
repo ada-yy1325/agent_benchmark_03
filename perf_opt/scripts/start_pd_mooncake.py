@@ -161,10 +161,10 @@ PD_PROFILES = {
         },
     },
     "opt_v1": {
-        "description": "Asymmetric admission: P tightly constrained (16 seqs / 4096 batched)",
+        "description": "Asymmetric admission: P tightly constrained (16 seqs / 8192 batched)",
         "prefill": {
             "max_num_seqs": 16,
-            "max_num_batched_tokens": 4096,
+            "max_num_batched_tokens": 8192,
             "gpu_memory_utilization": 0.9,
             "cudagraph_mode": "FULL_DECODE_ONLY",
         },
