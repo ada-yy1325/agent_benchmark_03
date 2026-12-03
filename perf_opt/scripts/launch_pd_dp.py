@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""PD with D-side DP: 1xP(TP8) + 4xD(TP2) with MTP.
+"""PD with D-side DP: 1xP(TP8) + 2xD(TP4) with MTP.
 
 Brings dual_mtp decode advantage into PD by splitting decode across
-4 TP2 groups. Each group handles subset of requests -> lower per-group
-batch -> lower TPOT.
+2 TP4 groups. TP2 proved OOM on 64GB cards; TP4 is the minimum
+workable split.
 """
 
 import os, sys, time, json, subprocess, glob
@@ -29,7 +29,7 @@ MC_ENV = {
 KV_EXTRA = {
     "mooncake_protocol": "ascend",
     "prefill": {"dp_size": 1, "tp_size": 8},
-    "decode":  {"dp_size": 1, "tp_size": 2},
+    "decode":  {"dp_size": 1, "tp_size": 4},
 }
 
 P_INSTANCES = [
@@ -38,10 +38,8 @@ P_INSTANCES = [
 ]
 
 D_INSTANCES = [
-    {"name": "decode_0", "devices": "8,9",   "port": 8001, "tp": 2, "kv_rank": 1, "dl_rank": 0, "dl_port": 9200},
-    {"name": "decode_1", "devices": "10,11", "port": 8002, "tp": 2, "kv_rank": 2, "dl_rank": 1, "dl_port": 9201},
-    {"name": "decode_2", "devices": "12,13", "port": 8003, "tp": 2, "kv_rank": 3, "dl_rank": 2, "dl_port": 9202},
-    {"name": "decode_3", "devices": "14,15", "port": 8004, "tp": 2, "kv_rank": 4, "dl_rank": 3, "dl_port": 9203},
+    {"name": "decode_0", "devices": "8,9,10,11",    "port": 8001, "tp": 4, "kv_rank": 1, "dl_rank": 0, "dl_port": 9200},
+    {"name": "decode_1", "devices": "12,13,14,15",   "port": 8002, "tp": 4, "kv_rank": 2, "dl_rank": 1, "dl_port": 9201},
 ]
 
 KV_PARALLEL_SIZE = 1
@@ -166,14 +164,14 @@ if __name__ == "__main__":
     for i, d_cfg in enumerate(D_INSTANCES):
         d_log = TMP + "/decode_" + str(i) + ".log"
         kv_port = 20003 + i
-        print("\n[2/3] Starting Decode " + str(i+1) + "/4 (NPU " + d_cfg["devices"] + ")...")
+        print("\n[2/3] Starting Decode " + str(i+1) + "/2 (NPU " + d_cfg["devices"] + ")...")
         d = launch_vllm(d_cfg["name"], d_cfg["devices"], d_cfg["port"],
                          d_cfg["tp"], d_cfg["dl_rank"], d_cfg["dl_port"],
                          d_cfg["kv_rank"], kv_port, "kv_consumer", d_log)
         all_procs.append(d)
         all_d_ports.append(d_cfg["port"])
 
-    print("\n[3/3] Waiting for all 4 Decode instances...")
+    print("\n[3/3] Waiting for all 2 Decode instances...")
     for port in all_d_ports:
         if not wait_health(port, timeout=1800):
             print("[ERROR] Decode :" + str(port) + " failed!")
@@ -182,10 +180,10 @@ if __name__ == "__main__":
             sys.exit(1)
 
     print("\n" + "=" * 60)
-    print("PD D-side DP: ALL 5 INSTANCES HEALTHY!")
+    print("PD D-side DP: ALL 3 INSTANCES HEALTHY!")
     print("   Prefill: http://127.0.0.1:8000 (NPU 0-7, TP8)")
     for i, port in enumerate(all_d_ports):
-        print("   Decode " + str(i) + ": http://127.0.0.1:" + str(port) + " (NPU " + str(8+i*2) + "-" + str(9+i*2) + ", TP2)")
+        print("   Decode " + str(i) + ": http://127.0.0.1:" + str(port) + " (NPU " + str(8+i*4) + "-" + str(11+i*4) + ", TP4)")
     print("=" * 60)
     try:
         while True:
