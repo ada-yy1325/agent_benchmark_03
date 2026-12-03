@@ -26,8 +26,9 @@ def validate_single(r: dict, strict: bool = False) -> list:
 
     if c > 0 and o > 0 and ttft_mean > 0 and tpot_mean > 0:
         # Check 1: throughput self-consistency
-        # Expected: total_tokens / total_time ≈ each request takes TTFT + TPOT×out_len
-        expected_tps = c * 1000.0 / (ttft_mean + tpot_mean * o)
+        # Throughput ≈ c * out_len * 1000 / (TTFT_mean + TPOT_mean * out_len)
+        # (num_req * out_len) / ((num_req / c) * per_req_time) = c * out_len / per_req_time
+        expected_tps = c * o * 1000.0 / (ttft_mean + tpot_mean * o)
         if measured > 0:
             deviation = abs(measured - expected_tps) / measured * 100
             if deviation > 10:
@@ -44,12 +45,12 @@ def validate_group(results: list, strict: bool = False) -> list:
     warnings = []
     sorted_results = sorted(results, key=lambda r: r.get("concurrency", 0))
 
-    # Check 2: TPOT p90 monotonic
+    # Check 2: TPOT p90 monotonic (with 0.5ms tolerance for rounding)
     prev_tpot, prev_c = None, None
     for r in sorted_results:
         c = r.get("concurrency", 0)
         tpot = r.get("tpot_ms", {}).get("p90", 0)
-        if prev_tpot is not None and tpot < prev_tpot:
+        if prev_tpot is not None and tpot < prev_tpot - 0.5:
             warnings.append(
                 f"[C2 TPOT_NON_MONOTONIC] c={c}: TPOT p90={tpot:.1f}ms < "
                 f"previous c={prev_c} TPOT p90={prev_tpot:.1f}ms")
