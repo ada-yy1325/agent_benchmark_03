@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""PD with D-side DP: 1xP(TP8) + 2xD(TP4) with MTP.
+"""PD with MTP speculative decoding: 1xP(TP8) + 1xD(TP8).
 
-Brings dual_mtp decode advantage into PD by splitting decode across
-2 TP4 groups. TP2 proved OOM on 64GB cards; TP4 is the minimum
-workable split.
+D-side DP (TP4/TP2) proven infeasible on 64GB NPUs due to EP scaling
+(EP=2 at TP4 stores 128 experts/card, 60GB/card OOM). TP8 is the
+minimum viable TP for this model on Ascend 910B2C.
+
+This launcher improves upon launch_pd_direct.py by adding MTP decoding
+(--speculative-config method=mtp) on both P and D.
 """
 
 import os, sys, time, json, subprocess, glob
@@ -29,7 +32,7 @@ MC_ENV = {
 KV_EXTRA = {
     "mooncake_protocol": "ascend",
     "prefill": {"dp_size": 1, "tp_size": 8},
-    "decode":  {"dp_size": 1, "tp_size": 4},
+    "decode":  {"dp_size": 1, "tp_size": 8},
 }
 
 P_INSTANCES = [
@@ -38,8 +41,7 @@ P_INSTANCES = [
 ]
 
 D_INSTANCES = [
-    {"name": "decode_0", "devices": "8,9,10,11",    "port": 8001, "tp": 4, "kv_rank": 1, "dl_rank": 0, "dl_port": 9200},
-    {"name": "decode_1", "devices": "12,13,14,15",   "port": 8002, "tp": 4, "kv_rank": 2, "dl_rank": 1, "dl_port": 9201},
+    {"name": "decode_0", "devices": "8,9,10,11,12,13,14,15", "port": 8001, "tp": 8, "kv_rank": 1, "dl_rank": 0, "dl_port": 9200},
 ]
 
 KV_PARALLEL_SIZE = 1
@@ -141,7 +143,7 @@ if __name__ == "__main__":
     os.makedirs(TMP, exist_ok=True)
     apply_patch()
     print("\n" + "=" * 60)
-    print("PD D-side DP: 1xP(TP8) + 4xD(TP2) with MTP")
+    print("PD+MTP: 1xP(TP8) + 1xD(TP8) with speculative decoding")
     print("=" * 60)
 
     all_procs, all_d_ports = [], []
@@ -149,7 +151,7 @@ if __name__ == "__main__":
     # Start P
     p_cfg = P_INSTANCES[0]
     p_log = TMP + "/prefill_0.log"
-    print("\n[1/3] Starting Prefill (NPU " + p_cfg["devices"] + ")...")
+    print("\n[1/2] Starting Prefill (NPU " + p_cfg["devices"] + ")...")
     p = launch_vllm(p_cfg["name"], p_cfg["devices"], p_cfg["port"],
                      p_cfg["tp"], p_cfg["dl_rank"], p_cfg["dl_port"],
                      p_cfg["kv_rank"], 20001, "kv_producer", p_log)
@@ -164,14 +166,14 @@ if __name__ == "__main__":
     for i, d_cfg in enumerate(D_INSTANCES):
         d_log = TMP + "/decode_" + str(i) + ".log"
         kv_port = 20003 + i
-        print("\n[2/3] Starting Decode " + str(i+1) + "/2 (NPU " + d_cfg["devices"] + ")...")
+        print("\n[2/2] Starting Decode (NPU " + d_cfg["devices"] + ")...")
         d = launch_vllm(d_cfg["name"], d_cfg["devices"], d_cfg["port"],
                          d_cfg["tp"], d_cfg["dl_rank"], d_cfg["dl_port"],
                          d_cfg["kv_rank"], kv_port, "kv_consumer", d_log)
         all_procs.append(d)
         all_d_ports.append(d_cfg["port"])
 
-    print("\n[3/3] Waiting for all 2 Decode instances...")
+    print("\n[2/2] Waiting for Decode instance...")
     for port in all_d_ports:
         if not wait_health(port, timeout=1800):
             print("[ERROR] Decode :" + str(port) + " failed!")
@@ -180,10 +182,10 @@ if __name__ == "__main__":
             sys.exit(1)
 
     print("\n" + "=" * 60)
-    print("PD D-side DP: ALL 3 INSTANCES HEALTHY!")
+    print("PD+MTP: ALL 2 INSTANCES HEALTHY!")
     print("   Prefill: http://127.0.0.1:8000 (NPU 0-7, TP8)")
     for i, port in enumerate(all_d_ports):
-        print("   Decode " + str(i) + ": http://127.0.0.1:" + str(port) + " (NPU " + str(8+i*4) + "-" + str(11+i*4) + ", TP4)")
+        print("   Decode " + str(i) + ": http://127.0.0.1:" + str(port) + " (NPU 8-15, TP8)")
     print("=" * 60)
     try:
         while True:
