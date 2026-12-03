@@ -67,14 +67,16 @@ MC_ENV = {
     "MC_TCP_PROGRESS_TIMEOUT_SEC": "30",
 }
 
-ADDITIONAL_CONFIG = json.dumps({
-    "ascend_compilation_config": {
-        "enable_npugraph_ex": False, "enable_static_kernel": False,
-    },
-    "enable_cpu_binding": True,
-    "enable_dsa_cp": True,
-    "multistream_overlap_shared_expert": True,
-}, separators=(",", ":"))
+def make_additional_config(flashcomm: str) -> str:
+    """Generate additional-config JSON. DSA CP requires SP (FlashComm1)."""
+    return json.dumps({
+        "ascend_compilation_config": {
+            "enable_npugraph_ex": False, "enable_static_kernel": False,
+        },
+        "enable_cpu_binding": True,
+        "enable_dsa_cp": (flashcomm == "1"),
+        "multistream_overlap_shared_expert": True,
+    }, separators=(",", ":"))
 
 KV_EXTRA = {
     "mooncake_protocol": "ascend",
@@ -144,7 +146,7 @@ def build_args(prefill: bool, port: int) -> list:
         "--compilation-config",
         json.dumps({"cudagraph_mode": p["cudagraph_mode"]}, separators=(",", ":")),
         "--kv-transfer-config", kv_config,
-        "--additional-config", ADDITIONAL_CONFIG,
+        "--additional-config", make_additional_config(p.get("flashcomm", "1")),
         "--tokenizer-mode", "deepseek_v4",
         "--tool-call-parser", "deepseek_v4",
         "--enable-auto-tool-choice",
