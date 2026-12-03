@@ -29,7 +29,7 @@ MC_ENV = {
 KV_EXTRA = {
     "mooncake_protocol": "ascend",
     "prefill": {"dp_size": 1, "tp_size": 8},
-    "decode":  {"dp_size": 4, "tp_size": 2},
+    "decode":  {"dp_size": 1, "tp_size": 2},
 }
 
 P_INSTANCES = [
