@@ -110,6 +110,16 @@ PD_PROFILES = {
         "prefill": {"max_num_seqs": 64, "max_num_batched_tokens": 16384, "gpu_memory_utilization": 0.9, "cudagraph_mode": "FULL_DECODE_ONLY", "block_size": 128, "flashcomm": "1"},
         "decode":  {"max_num_seqs": 64, "max_num_batched_tokens": 16384, "gpu_memory_utilization": 0.92, "cudagraph_mode": "FULL_DECODE_ONLY", "block_size": 128, "flashcomm": "0"},
     },
+# ── S1: num_speculative_tokens=3 (1→3 expect 1.92× decode throughput) ──
+    # Theory: 1→3 draft tokens cuts decode steps by ~half, TPOT from 29→15-18ms
+    "opt_spec3": {
+        "prefill": {"max_num_seqs": 64, "max_num_batched_tokens": 16384, "gpu_memory_utilization": 0.9, "cudagraph_mode": "FULL_DECODE_ONLY", "block_size": 128, "num_spec_tokens": 3, "spec_enforce_eager": True},
+        "decode":  {"max_num_seqs": 64, "max_num_batched_tokens": 16384, "gpu_memory_utilization": 0.92, "cudagraph_mode": "FULL_DECODE_ONLY", "block_size": 128, "num_spec_tokens": 3, "spec_enforce_eager": True},
+    },
+    "opt_spec3_piecewise": {
+        "prefill": {"max_num_seqs": 64, "max_num_batched_tokens": 16384, "gpu_memory_utilization": 0.9, "cudagraph_mode": "FULL_DECODE_ONLY", "block_size": 128, "num_spec_tokens": 3, "spec_enforce_eager": False},
+        "decode":  {"max_num_seqs": 64, "max_num_batched_tokens": 16384, "gpu_memory_utilization": 0.92, "cudagraph_mode": "FULL_DECODE_ONLY", "block_size": 128, "num_spec_tokens": 3, "spec_enforce_eager": False},
+    },
 }
 PD_PROFILE = PD_PROFILES["baseline"]  # default, overridden by --profile
 
@@ -142,7 +152,7 @@ def build_args(prefill: bool, port: int) -> list:
         "--quantization", "ascend",
         "--block-size", str(p.get("block_size", 128)),
         "--speculative-config",
-        json.dumps({"method": "mtp", "num_speculative_tokens": 1, "enforce_eager": True}, separators=(",", ":")),
+        json.dumps({"method": "mtp", "num_speculative_tokens": p.get("num_spec_tokens", 1), "enforce_eager": p.get("spec_enforce_eager", True)}, separators=(",", ":")),
         "--compilation-config",
         json.dumps({"cudagraph_mode": p["cudagraph_mode"]}, separators=(",", ":")),
         "--kv-transfer-config", kv_config,
