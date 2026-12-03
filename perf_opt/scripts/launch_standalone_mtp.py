@@ -2,8 +2,9 @@
 """Standalone (non-PD) single/dual MTP deployment for new-stack re-baseline.
 
 Usage:
-  python3 perf_opt/scripts/launch_standalone_mtp.py --mode single   # 1×TP8 (NPU 0-7)
-  python3 perf_opt/scripts/launch_standalone_mtp.py --mode dual     # 2×TP8 (NPU 0-7 + 8-15)
+  python3 perf_opt/scripts/launch_standalone_mtp.py --mode single          # spec=1 (default)
+  python3 perf_opt/scripts/launch_standalone_mtp.py --mode dual            # spec=1
+  python3 perf_opt/scripts/launch_standalone_mtp.py --mode dual --spec 2   # spec=2
 
 The command args mirror PD decode minus kv_transfer_config/mooncake.
 """
@@ -35,7 +36,7 @@ def make_additional_config() -> str:
         "multistream_overlap_shared_expert": True,
     }, separators=(",", ":"))
 
-def build_args(port: int) -> list:
+def build_args(port: int, spec_tokens: int = 1) -> list:
     """Build vllm serve args for standalone MTP."""
     args = [
         MODEL, "--host", "0.0.0.0", "--port", str(port),
@@ -52,7 +53,7 @@ def build_args(port: int) -> list:
         "--quantization", "ascend",
         "--block-size", "128",
         "--speculative-config",
-        json.dumps({"method": "mtp", "num_speculative_tokens": 1, "enforce_eager": True}, separators=(",", ":")),
+        json.dumps({"method": "mtp", "num_speculative_tokens": spec_tokens, "enforce_eager": True}, separators=(",", ":")),
         "--compilation-config",
         json.dumps({"cudagraph_mode": "FULL_DECODE_ONLY"}, separators=(",", ":")),
         "--additional-config", make_additional_config(),
@@ -63,7 +64,7 @@ def build_args(port: int) -> list:
     ]
     return args
 
-def launch_vllm(name: str, devices: str, port: int, logfile: str) -> subprocess.Popen:
+def launch_vllm(name: str, devices: str, port: int, logfile: str, spec_tokens: int = 1) -> subprocess.Popen:
     env = os.environ.copy()
     env["ASCEND_RT_VISIBLE_DEVICES"] = devices
     env["PYTORCH_NPU_ALLOC_CONF"] = "expandable_segments:True"
@@ -75,7 +76,7 @@ def launch_vllm(name: str, devices: str, port: int, logfile: str) -> subprocess.
     env["OMP_PROC_BIND"] = "false"
     env["HCCL_INTRA_ROCE_ENABLE"] = "1"
     env["ASCEND_BUFFER_POOL"] = "4:8"
-    args = build_args(port)
+    args = build_args(port, spec_tokens)
     cmd = ["vllm", "serve"] + args
     print(f"\n[{name}] Starting vllm devices={devices} port={port}", flush=True)
     with open(logfile, "w") as log:
@@ -105,20 +106,23 @@ if __name__ == "__main__":
     parser = ap.ArgumentParser(description="Standalone MTP Launcher")
     parser.add_argument("--mode", default="dual", choices=["single", "dual"],
                         help="single=1×TP8(NPU0-7), dual=2×TP8(NPU0-7+NPU8-15)")
+    parser.add_argument("--spec", type=int, default=1, choices=[1, 2, 3],
+                        help="num_speculative_tokens for MTP (default: 1)")
     args_p = parser.parse_args()
+    spec = args_p.spec
 
     os.makedirs(TMP, exist_ok=True)
     apply_patch()
 
     print("\n" + "="*60, flush=True)
-    print(f"Standalone {args_p.mode}_mtp Deployment", flush=True)
+    print(f"Standalone {args_p.mode}_mtp spec={spec} Deployment", flush=True)
     print("="*60, flush=True)
 
     procs = []
     if args_p.mode in ("single", "dual"):
         log0 = f"{TMP}/server0.log"
         print(f"\n{'[1/1]' if args_p.mode=='single' else '[1/2]'} Starting Server 0 (NPU 0-7)...", flush=True)
-        p0 = launch_vllm("server0", "0,1,2,3,4,5,6,7", 8000, log0)
+        p0 = launch_vllm("server0", "0,1,2,3,4,5,6,7", 8000, log0, spec)
         procs.append(p0)
         print(f"\nWaiting for :8000 health...", flush=True)
         if not wait_health(8000):
@@ -129,7 +133,7 @@ if __name__ == "__main__":
     if args_p.mode == "dual":
         log1 = f"{TMP}/server1.log"
         print(f"\n[2/2] Starting Server 1 (NPU 8-15)...", flush=True)
-        p1 = launch_vllm("server1", "8,9,10,11,12,13,14,15", 8001, log1)
+        p1 = launch_vllm("server1", "8,9,10,11,12,13,14,15", 8001, log1, spec)
         procs.append(p1)
         print(f"\nWaiting for :8001 health...", flush=True)
         if not wait_health(8001):
@@ -138,7 +142,7 @@ if __name__ == "__main__":
             sys.exit(1)
 
     print("\n" + "="*60, flush=True)
-    print(f"{args_p.mode}_mtp: ALL HEALTHY!", flush=True)
+    print(f"{args_p.mode}_mtp spec={spec}: ALL HEALTHY!", flush=True)
     for i, p in enumerate(procs):
         print(f"   Server {i}: http://127.0.0.1:{8000+i} (PID={p.pid})", flush=True)
     print("="*60, flush=True)
