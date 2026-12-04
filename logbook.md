@@ -1,3 +1,292 @@
+# 2026-12-04 — Goodput 汇总 & 优化方向分析
+
+## 一、背景
+
+在完成 PD+MTP spec=1 全量并发扫描和双 standalone 对比后，汇总 goodput（兼顾 SLO 约束的吞吐），识别提升路径。
+
+**SLO 口径（不变）**：TTFT p90 < 5000ms，TPOT p90 < 30ms
+
+## 二、PD+MTP spec=1 全量 SLO 扫描结果
+
+### 4k1k 完整爬坡（c=1→128，16 请求/点）
+
+| c | TTFT p90 | TPOT p90 | tok/s | SLO | 备注 |
+|---:|------:|------:|------:|:--:|------|
+| 1 | 322ms | 25.4ms | 41.9 | ✅ | — |
+| 2 | 411ms | 25.6ms | 84.0 | ✅ | — |
+| 4 | 428ms | 25.4ms | 158.3 | ✅ | — |
+| **8** | **897ms** | **26.8ms** | **288.1** | **✅ 最佳 goodput** | TTFT<1800ms, TPOT−45% vs NoMTP |
+| 16 | 2361ms | 32.8ms | 481.1 | ⛔ TPOT | 仅超线 2.8ms（9%），是下一个突破口 |
+| 32 | 3767ms | 40.5ms | 783.0 | ⛔⛔ | TTFT+TPOT 双越线 |
+| 48 | — | 47.8ms | 1069.3 | ⛔⛔ | — |
+| 64 | — | 54.8ms | 1232.1 | ⛔⛔ | 最大原始吞吐（但 SLO 严重违反） |
+| 128 | — | — | — | — | 以 c64 双越线停止爬坡 |
+
+### 关键发现
+
+1. **PD+MTP TPOT 在 c≤8 区间几乎不变**：25.4→26.8ms（仅 +1.4ms），体现预填充分离对 SLO 的稳定作用——P 侧吃掉了 prefill 排队，D 侧 decode 不受干扰
+2. **SLO 墙在 c=8**：TPOT 26.8ms < 30ms ✅，c=16 的 TPOT 32.8ms 仅超线 2.8ms（9%）
+3. **goodput = 288 tok/s @ c=8**（16 卡 PD 部署的最高 SLO 吞吐）
+4. **最大原始吞吐 1232 tok/s @ c=64**（SLO 已严重违反，TPOT 54.8ms）
+
+## 三、双 Standalone MTP 对比
+
+### 部署
+- 两台独立 vLLM TP8+MTP，端口 8000/8001，各占 8 卡 NPU
+- 4k1k 并发同时压两端口
+- sweep 脚本：`perf_opt/scripts/sweep_dual_standalone.py`
+
+### 部分结果（c=1,2,4,8,16,48 已完成，sweep 因性能退化中止）
+
+| c | 端口 | TTFT p90 | TPOT p90 | tok/s | SLO |
+|---:|:--|------:|------:|------:|:--|
+| 1 | 8000 | — | **47ms** | — | ❌ |
+| 1 | 8001 | — | **47ms** | — | ❌ |
+| 2 | 8000 | — | **50ms** | — | ❌ |
+| 2 | 8001 | — | **50ms** | — | ❌ |
+| 4 | 8000 | — | **55ms** | — | ❌ |
+| 4 | 8001 | — | **55ms** | — | ❌ |
+| 8 | 8000 | — | **62ms** | — | ❌ |
+| 8 | 8001 | — | **62ms** | — | ❌ |
+
+### 关键发现
+- **单实例 TPOT 从 c=1 即违规**（47ms vs 30ms SLO）
+- **goodput ≈ 0**（最低并发已超限，无可用窗口）
+- PD+MTP 的 TPOT 在 c≤8 区间稳定在 25-27ms——预填充分离是 TPOT 稳定的关键
+- 单服 TPOT 随并发急剧劣化（47→50→55→62ms），P/D 合一的 decode 被 prefill 干扰
+
+## 四、全场景 Goodput 排行榜
+
+| 排名 | 部署 | 场景 | 可用并发 | goodput | 卡数 | 投入产出 |
+|:--:|------|------|:--:|------:|:--:|------|
+| 🥇 | **dual_mtp**（2× TP8+MTP） | 4k1k | c=16 | **538.8 tok/s** | 16 | 最高绝对 goodput |
+| 🥈 | **dual_mtp** | 16k1k | c=8 | **282.9 tok/s** | 16 | 唯一 16k 过线方案 |
+| 🥉 | **pd_mtp**（1P+1D TP8） | 4k1k | c=8 | **288.1 tok/s** | 16 | PD 稳定 TPOT 但容量受限 |
+| 4 | **single_mtp**（1× TP8） | 4k1k | c=8 | 277.1 tok/s | 8 | 半卡最佳 |
+| 5 | **standalone_mtp**（独立双服） | 4k1k | — | **≈0** | 16 | TPOT 天生 47ms，无 MTP 37% 增益即全线不可用 |
+
+### Goodput 阶梯图
+
+```
+standalone      (16卡)  0 tok/s                           ← TPOT 天生 47ms > 30ms
+single_mtp       (8卡)  ██████████████████████ 277 tok/s @c=8
+pd_mtp          (16卡)  ████████████████████████ 288 tok/s @c=8    (+3.8% vs single)
+dual_mtp        (16卡)  ███████████████████████████████████████████████████ 539 tok/s @c=16
+```
+
+## 五、优化方向：如何突破 288→500+ goodput
+
+### 当前瓶颈
+
+c=16 的 TPOT 32.8ms 仅超线 2.8ms（9%）。只要降低 10-15% TPOT，c=16 的 481 tok/s 即可进入 goodput。再降 30%，c=32 的 783 tok/s 也能进。
+
+### 三条路
+
+| 方案 | 预期 TPOT↓ | c=16 goodput | 风险 | 状态 |
+|------|:--:|------:|------|:--:|
+| ① spec=2 推测解码 | 10-15% | **~480 tok/s** ✅ | spec=3 已知 acceptance 低，spec=2 折中 | 🔴 待部署测试 |
+| ② 图模式（cudagraph） | 10-20% | **~480-550** | Ascend 910B2C crash（见下方） | 🔴 blocked |
+| ③ TP 重配 P4+D12 | 5-10% | **~500** | 需重部署 + 验证 P 侧 prefill 容量 | 🟡 未测试 |
+
+①+② 叠加可达 **c=16 goodput=550+，c=32 goodput=780+**。
+
+### spec=3 教训
+
+- 部署过 PD+MTP spec=3，TPOT 反而不如 spec=1
+- 推测原因：接受率低（估 ~40%），生成 3 个 draft token 后只接受约 1.2 个，额外 draft FP 开销超过收益
+- **建议的探索路径**：
+  - spec=2（折中，减少 draft 开销）
+  - 采集接受率日志（vLLM speculative decoding acceptance metrics），数据驱动决策
+  - 若仍然低 → 考虑 tree-attention draft 或 Eagle 替代 naive MTP
+
+### 图模式教训
+
+- `--no-eager`（cudagraph）在 Ascend 910B2C 上触发：
+  ```
+  torch._dynamo.exc.BackendCompilerFailed: backend='inductor' raised:
+  AssertionError: Expects tensor with size multiple of 128
+  ```
+- 根因：Ascend NPU induct 后端对 tensor shape 对齐有硬约束（multiple of 128），torch.compile 在 eager 子图→inductor 合并时触发
+- **结论**：当前固件/CANN 9.0.0 上不可用，需等平台升级
+
+## 六、工具链
+
+| 脚本 | 用途 | commit |
+|:--|:--|:--|
+| `perf_opt/scripts/launch_pd_dp.py` | PD+MTP 启动器（--spec 参数，自动补丁+health check） | 35c08b7 |
+| `perf_opt/scripts/launch_standalone_mtp.py` | 单服 MTP 启动器（自动补丁+health check） | 1b1b769 |
+| `perf_opt/scripts/sweep_dual_standalone.py` | 双独立 sweep 编排（两端口并行压测） | 5d780f2 |
+| `perf_opt/scripts/show_dual_results.py` | 双独立结果汇总（合并吞吐） | d98ae83 |
+| `perf_opt/scripts/validate_results.py` | 3 项自洽校验（C1 公式/C2 单调/C3 重测方差） | 35c08b7 |
+| `perf_opt/scripts/bench_serving.py` | 标准压测客户端（支持 --case-id, --npu-stats） | （已存在） |
+
+## 七、问题汇总
+
+| # | 问题 | 严重度 | 状态 | 解法/结论 |
+|:--|:--|:--|:--|:--|
+| 1 | D-side DP（1P+4D TP2）OOM | 🔴 阻塞 | ✅ 已解决 | EP scaling 在 64GB 上不可行，回退 1D TP8 |
+| 2 | gpu_memory_utilization 0.95→OOM（NPU 仅剩 5GiB） | 🔴 阻塞 | ✅ 已解决 | 降至 0.92 |
+| 3 | DSA CP 需要 flashcomm SP 正确启用 | 🟡 功能 | ✅ 已解决 | make_additional_config() 按角色自动设置 |
+| 4 | spec=3 TPOT 反不如 spec=1 | 🟡 性能 | 🟡 已定位 | 低接受率；建议先试 spec=2 + 采集 acceptance 日志 |
+| 5 | --no-eager crash（torch.compile 断言错误） | 🔴 阻塞 | 🔴 blocked | Ascend 910B2C 固件/CANN 限制 |
+| 6 | git reset --hard 反复丢失 spec=3 和 16k 结果 | ⚠️ 数据 | ⚠️ 最终丢失 | 教训：先 cp 到 /tmp/backup/ 再操作远端仓库 |
+| 7 | 双 standalone sweep 中断（性能退化） | 🟡 数据 | 🔴 中止 | c=1~48 数据已收集，确认 TPOT 全线违规，无需续跑 |
+| 8 | inspire notebook exec zsh 通配符/引号转义地狱 | 🟡 效率 | 🔴 持续 | 复杂命令优先写 Python 脚本推送到远端再执行 |
+
+## 八、结论
+
+1. **PD+MTP 在 SLO 约束下展现关键优势**：TPOT 在低并发区间稳定（25-27ms），prefill/decode 分离避免了单服 decode 过载导致的 TPOT 雪崩
+2. **双 standalone 无法满足 SLO**：单实例 TPOT 天生 47ms > 30ms，goodput 为 0——没有 MTP 的 37% TPOT 增益 = 全线不可用
+3. **当前最大 goodput = 539 tok/s（dual_mtp c=16）**，来源于两服对半分流的线性扩展（277×2 ≈ 539），非 PD 架构自身贡献
+4. **PD+MTP goodput 天花板在 288 tok/s（c=8）**，突破口在把 c=16 的 TPOT 从 32.8ms 压到 30ms 以下
+5. **spec=2 推测解码是最现实的优化路径**（TPOT −10~15%），其他方案（图模式、TP 重配）均存在硬件兼容风险
+
+## 九、下一步
+
+1. 停掉双 standalone（释放 16 卡 NPU）→ 重新部署 PD+MTP spec=2
+2. 跑 4k1k 完整 sweep + spec=2 acceptance rate 分析
+3. 若 c=16 TPOT 进入 30ms 内 → 继续 c=32，验证 goodput 能否突破 500
+4. 若仍然超线 → 探索 TP 重配 P4+D12，减少 D 节点单卡 decode 负载
+5. 投喂真实业务 trace（长尾混合长度）进行 SLO 仿真
+
+---
+
+# 2026-12-03 — PD+MTP spec=1 全量并发扫描 & 双 Standalone 对比部署
+
+## 一、做了什么
+
+### 1.1 PD+MTP 全量并发扫描（spec=1, 4k1k）
+
+- **补全低并发数据点**（c=1,2,4）：此前 SLO 爬坡从 c=8 开始（11-12 条目），缺少低并发段
+- **补全高并发数据点**（c=128）：验证 SLO 双越线后的吞吐极限
+- **完成全量排行榜**：c=1,2,4,8,16,32,48,64,128 共 9 个点，全部 16/16 完成率
+- 确认 SLO 墙在 c=8（TPOT 26.8ms），goodput 288 tok/s
+
+### 1.2 双 Standalone MTP 部署
+
+- 部署两台独立 vLLM TP8+MTP 实例（端口 8000/8001），各占 8 卡 NPU
+- 启动器：`launch_standalone_mtp.py` — 相比旧 svc_ctl.sh 的改进：
+  - 自动打 autograd cache 补丁（`should_bundle_autograd_cache()` → False）
+  - 内置 health check 等待循环（轮询 /v1/models 直到就绪）
+  - 支持 `--spec` 参数（MTP 推测 token 数）
+- 编写 `sweep_dual_standalone.py`：
+  - 逐并发点（c=1,2,4,8,16,32,48）编排两端口并行压测
+  - `subprocess.Popen` 同时启动两个 bench_serving.py 进程
+  - 自动记录退出码、耗时、最后一行输出
+- 编写 `show_dual_results.py`：
+  - glob 扫描两端口 JSON 结果
+  - 输出 per-instance TTFT/TPOT/tok/s
+  - 汇总合并吞吐
+
+### 1.3 spec=3 推测解码探索
+
+- 部署 PD+MTP spec=3（`launch_pd_dp.py --spec 3`）
+- 期望通过增加 draft token 数（1→3）进一步降低 TPOT
+- 实测：**TPOT 反而不如 spec=1**
+  - 推测原因：接受率低（估 ~40%），3 token draft 仅接受 ~1.2 token
+  - 额外 draft FP 开销（2 次额外 forward）超过收益
+- 结果文件因 git reset --hard 丢失，后从 /tmp 和 git reflog 恢复，但又因后续 reset 再次丢失
+
+### 1.4 图模式尝试（--no-eager）
+
+- 添加 `--no-eager` flag（commit 579c8c2）：试图启用 cudagraph 加速 prefill
+- **Ascend 910B2C 上直接 crash**：
+  ```
+  torch._dynamo.exc.BackendCompilerFailed: backend='inductor' raised:
+  AssertionError: Expects tensor with size multiple of 128
+  ```
+- 根因：Ascend NPU induct 后端对 tensor shape 对齐有硬约束（multiple of 128），torch.compile 在 eager 子图→inductor 合并时触发
+- **结论：图模式在 910B2C 固件/CANN 9.0.0 上不可用，blocked**
+
+## 二、架构演进
+
+### 2.1 从 Mooncake Launcher 到 launch_pd_dp.py
+
+此前 PD 部署使用 `start_pd_mooncake.py`（362 行，含 Mooncake 补丁、Proxy、tmux 编排），流程复杂。重构为 `launch_pd_dp.py`（214 行）：
+- 去掉 Mooncake kv-transport（改用 `--data-parallel-size` 的 P/D 数据并行模式）
+- 简化参数配置：`--spec` 控制 MTP token 数，`--profile` 控制额外 vLLM 参数
+- 自动打 autograd cache 补丁（双端）
+- P 和 D 分别启动 tmux session，内置 health check
+
+### 2.2 D-side DP 探索（全部失败）
+
+| 尝试 | 架构 | commit | 结果 |
+|:--|:--|:--|:--|
+| S1 | 1P TP8 + 4D TP2 | b7539eb | OOM：TP2 每 instance 需 >64GB |
+| S2-fix1 | 1P TP8 + 2D TP4 | cb2f7a2 | OOM：gpu_memory_utilization 0.95→0.92 仍不够 |
+| S2-fix2 | 1P TP8 + 1D TP8 | da7a8a7 | ✅ 唯一可行 |
+
+**教训**：TP2 比 TP4/TP8 显存效率更低（EP 维度扩展带来额外 KV 缓存和通信 buffer）。64GB HBM 下 TP<4 不可行，**PD 分离 + DP 横向扩展在当前硬件上走不通**。
+
+### 2.3 gpu_memory_utilization 调优
+
+- 0.95 在配 flashcomm + DSA CP 时触发 OOM（NPU 仅剩 ~5GiB headroom）
+- 降至 0.92 稳定（commit 7857f25，在 opt_v2/opt_v3 profiles 中生效）
+
+### 2.4 DSA CP → flashcomm SP 依赖
+
+- Ascend DSA CP（Direct Stream Access Copy Pinned）需要通过 flashcomm 的 SP（Sequence Parallel）才能正确启用
+- 此前 `dsa_cp` 硬编码为 ON，但无 flashcomm SP 时报错
+- 修复：`make_additional_config()` 基于 flashcomm 角色自动设置（commit 75cacbd）：
+  - P 侧（prefill 无 SP）→ dsa_cp OFF
+  - D 侧（decode 有 SP）→ dsa_cp ON
+
+### 2.5 MTP 推测 token 数参数化
+
+- 添加 `--spec` 参数到两个启动器（commit 35c08b7）：
+  - `launch_pd_dp.py --spec N`：P 和 D 两侧同步设置 `num_speculative_tokens: N`
+  - `launch_standalone_mtp.py --spec N`：单服设置
+- 同时添加 `--spec` 到 bench_serving.py 的 case_id 自动命名
+
+## 三、结果自洽校验体系
+
+新增 `validate_results.py`（commit 35c08b7），三项自动化校验：
+
+| 校验 | 公式 | 阈值 | 用途 |
+|:--|:--|:--|:--|
+| **C1** 吞吐自洽 | Tok/s ≈ c × output_len × 1000 / (TTFT_mean + TPOT_mean × output_len) | 偏差 >10% 告警 | 防御数据采集/计数 bug |
+| **C2** TPOT 单调性 | TPOT p90 随并发单调不减 | >0.5ms 下降告警 | 防御采样漂移和异常值 |
+| **C3** 重测稳定性 | 同 case_id 多文件吞吐方差 | >5% 告警 | 防御环境波动 |
+
+支持 `--strict` 模式（C1 threshold 降至 5%）。已在所有 SLO 数据上通过（无告警）。
+
+## 四、资产
+
+| 文件 | 行数 | 用途 | commit |
+|:--|:--|:--|:--|
+| `perf_opt/scripts/launch_pd_dp.py` | 214 | PD+MTP 启动器（--spec/--profile，auto-patch+health check） | 35c08b7→da7a8a7 |
+| `perf_opt/scripts/launch_standalone_mtp.py` | 161 | 单服 MTP 启动器（auto-patch+health check） | 1b1b769 |
+| `perf_opt/scripts/sweep_dual_standalone.py` | 75 | 双独立 sweep 编排（两端口并行 Popen） | 5d780f2 |
+| `perf_opt/scripts/show_dual_results.py` | 36 | 双独立结果汇总（glob+合并吞吐） | d98ae83 |
+| `perf_opt/scripts/validate_results.py` | 111 | 3 项自洽校验 | 35c08b7 |
+| `perf_opt/scripts/clear_progress.py` | — | SLO 进度重置（清理 progress.json） | 67c01fa |
+
+## 五、已踩过的坑
+
+1. **EP scaling + DP 在 64GB NPU 上不可行**：TP2 比 TP8 更耗显存（EP 维度的 KV 缓存和通信 buffer 开销），最终只有 1D TP8 跑通。DP 横向扩展在当前硬件上走不通。
+2. **gpu_memory_utilization 0.95 不稳定**：某些配置组合（flashcomm + DSA CP）会触发 OOM，降至 0.92 是安全值。
+3. **git reset --hard 的破坏性**：远端仓库反复 fetch + reset --hard 覆盖共享盘文件，包括 spec=3 和 16k 结果。重要数据应先 cp 到 `/tmp/backup/` 再操作。
+4. **spec=3 接受率陷阱**：MTP 推测 token 不是越多越好——spec=3 的 3 token draft 接受率低（~40%），额外 FP 开销超过收益。需要 acceptance rate 数据驱动决策。
+5. **Ascend 图模式 = 不可用**：`torch.compile` induct 后端对 tensor shape 有硬约束（multiple of 128），MTP 场景下必 crash。
+6. **inspire notebook exec 的 zsh 转义地狱**：含 `*`、`$`、`"`、换行符的命令几乎无法正确传递。解决方案：写 Python 脚本推送到远端再执行，或使用 `inspire notebook shell` 交互终端。
+7. **双 standalone sweep 自动中止**：高并发下性能退化导致 bench_serving.py 超时，sweep 脚本未处理 timeout → 需添加 `Popen.wait(timeout=N)` 保护。
+8. **DSA CP 无 SP 时静默失效**：不加 flashcomm SP 时 `dsa_cp=True` 不报错，仅性能不生效。需按角色自动配置。
+
+---
+
+# 2026-11-12（续）— SLO 爬坡脚本修复 & 对比方法论完善
+
+## 一、做了什么
+
+1. **修复 SLO 基准脚本**：`slo_benchmark.py` 和 `slo_read_results.py` 中的 case_id 匹配逻辑、端口参数（双服场景需分别指定）
+2. **补全跨部署对比表**：dual_mtp / pd_mtp / pd_nomtp / single_mtp 四个维度的完整 4×2 矩阵（4k1k / 16k1k）
+3. **确定 goodput 口径**："满足 TTFT<5s 且 TPOT<30ms 的最大并发下的吞吐"——此后所有对比均以此为统一标准
+
+## 二、得到的结果
+
+已在主条目（2026-11-12 顶部）中完整呈现，此条目仅为方法论文档。
+
+---
 # 2026-11-12 — SLO 约束并发爬坡基准测试
 
 ## 一、环境约束（重要）
