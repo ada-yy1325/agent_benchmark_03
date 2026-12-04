@@ -36,8 +36,11 @@ def make_additional_config() -> str:
         "multistream_overlap_shared_expert": True,
     }, separators=(",", ":"))
 
-def build_args(port: int, spec_tokens: int = 1) -> list:
+def build_args(port: int, spec_tokens: int = 1, use_eager: bool = True) -> list:
     """Build vllm serve args for standalone MTP."""
+    spec_cfg = {"method": "mtp", "num_speculative_tokens": spec_tokens}
+    if use_eager:
+        spec_cfg["enforce_eager"] = True
     args = [
         MODEL, "--host", "0.0.0.0", "--port", str(port),
         "--max-model-len", "133120",
@@ -53,7 +56,7 @@ def build_args(port: int, spec_tokens: int = 1) -> list:
         "--quantization", "ascend",
         "--block-size", "128",
         "--speculative-config",
-        json.dumps({"method": "mtp", "num_speculative_tokens": spec_tokens, "enforce_eager": True}, separators=(",", ":")),
+        json.dumps(spec_cfg, separators=(",", ":")),
         "--compilation-config",
         json.dumps({"cudagraph_mode": "FULL_DECODE_ONLY"}, separators=(",", ":")),
         "--additional-config", make_additional_config(),
@@ -64,7 +67,7 @@ def build_args(port: int, spec_tokens: int = 1) -> list:
     ]
     return args
 
-def launch_vllm(name: str, devices: str, port: int, logfile: str, spec_tokens: int = 1) -> subprocess.Popen:
+def launch_vllm(name: str, devices: str, port: int, logfile: str, spec_tokens: int = 1, use_eager: bool = True) -> subprocess.Popen:
     env = os.environ.copy()
     env["ASCEND_RT_VISIBLE_DEVICES"] = devices
     env["PYTORCH_NPU_ALLOC_CONF"] = "expandable_segments:True"
@@ -76,7 +79,7 @@ def launch_vllm(name: str, devices: str, port: int, logfile: str, spec_tokens: i
     env["OMP_PROC_BIND"] = "false"
     env["HCCL_INTRA_ROCE_ENABLE"] = "1"
     env["ASCEND_BUFFER_POOL"] = "4:8"
-    args = build_args(port, spec_tokens)
+    args = build_args(port, spec_tokens, use_eager)
     cmd = ["vllm", "serve"] + args
     print(f"\n[{name}] Starting vllm devices={devices} port={port}", flush=True)
     with open(logfile, "w") as log:
@@ -108,21 +111,25 @@ if __name__ == "__main__":
                         help="single=1×TP8(NPU0-7), dual=2×TP8(NPU0-7+NPU8-15)")
     parser.add_argument("--spec", type=int, default=1, choices=[1, 2, 3],
                         help="num_speculative_tokens for MTP (default: 1)")
+    parser.add_argument("--no-eager", action="store_true",
+                        help="Disable enforce_eager in speculative config (enable graph/cudagraph mode)")
     args_p = parser.parse_args()
     spec = args_p.spec
+    use_eager = not args_p.no_eager
 
     os.makedirs(TMP, exist_ok=True)
     apply_patch()
 
+    eager_str = "eager" if use_eager else "graph"
     print("\n" + "="*60, flush=True)
-    print(f"Standalone {args_p.mode}_mtp spec={spec} Deployment", flush=True)
+    print(f"Standalone {args_p.mode}_mtp spec={spec} {eager_str} Deployment", flush=True)
     print("="*60, flush=True)
 
     procs = []
     if args_p.mode in ("single", "dual"):
         log0 = f"{TMP}/server0.log"
         print(f"\n{'[1/1]' if args_p.mode=='single' else '[1/2]'} Starting Server 0 (NPU 0-7)...", flush=True)
-        p0 = launch_vllm("server0", "0,1,2,3,4,5,6,7", 8000, log0, spec)
+        p0 = launch_vllm("server0", "0,1,2,3,4,5,6,7", 8000, log0, spec, use_eager)
         procs.append(p0)
         print(f"\nWaiting for :8000 health...", flush=True)
         if not wait_health(8000):
@@ -133,7 +140,7 @@ if __name__ == "__main__":
     if args_p.mode == "dual":
         log1 = f"{TMP}/server1.log"
         print(f"\n[2/2] Starting Server 1 (NPU 8-15)...", flush=True)
-        p1 = launch_vllm("server1", "8,9,10,11,12,13,14,15", 8001, log1, spec)
+        p1 = launch_vllm("server1", "8,9,10,11,12,13,14,15", 8001, log1, spec, use_eager)
         procs.append(p1)
         print(f"\nWaiting for :8001 health...", flush=True)
         if not wait_health(8001):
@@ -142,7 +149,7 @@ if __name__ == "__main__":
             sys.exit(1)
 
     print("\n" + "="*60, flush=True)
-    print(f"{args_p.mode}_mtp spec={spec}: ALL HEALTHY!", flush=True)
+    print(f"{args_p.mode}_mtp spec={spec} {eager_str}: ALL HEALTHY!", flush=True)
     for i, p in enumerate(procs):
         print(f"   Server {i}: http://127.0.0.1:{8000+i} (PID={p.pid})", flush=True)
     print("="*60, flush=True)

@@ -78,7 +78,10 @@ def build_kv_config(role, rank, kv_port):
         "kv_connector_extra_config": KV_EXTRA,
     }, separators=(",", ":"))
 
-def build_args(role, port, tp, dl_rank, dl_port, kv_rank, kv_port, spec_tokens=1):
+def build_args(role, port, tp, dl_rank, dl_port, kv_rank, kv_port, spec_tokens=1, use_eager=True):
+    spec_cfg = {"method": "mtp", "num_speculative_tokens": spec_tokens}
+    if use_eager:
+        spec_cfg["enforce_eager"] = True
     args = [
         MODEL, "--host", "0.0.0.0", "--port", str(port),
         "--max-model-len", "133120",
@@ -94,7 +97,7 @@ def build_args(role, port, tp, dl_rank, dl_port, kv_rank, kv_port, spec_tokens=1
         "--quantization", "ascend",
         "--block-size", "128",
         "--speculative-config",
-        json.dumps({"method": "mtp", "num_speculative_tokens": spec_tokens, "enforce_eager": True}, separators=(",", ":")),
+        json.dumps(spec_cfg, separators=(",", ":")),
         "--compilation-config",
         json.dumps({"cudagraph_mode": "FULL_DECODE_ONLY"}, separators=(",", ":")),
         "--kv-transfer-config", build_kv_config(role, kv_rank, kv_port),
@@ -106,7 +109,7 @@ def build_args(role, port, tp, dl_rank, dl_port, kv_rank, kv_port, spec_tokens=1
     ]
     return args
 
-def launch_vllm(name, devices, port, tp, dl_rank, dl_port, kv_rank, kv_port, role, logfile, spec_tokens=1):
+def launch_vllm(name, devices, port, tp, dl_rank, dl_port, kv_rank, kv_port, role, logfile, spec_tokens=1, use_eager=True):
     env = os.environ.copy()
     env["ASCEND_RT_VISIBLE_DEVICES"] = devices
     env["PYTORCH_NPU_ALLOC_CONF"] = "expandable_segments:True"
@@ -120,7 +123,7 @@ def launch_vllm(name, devices, port, tp, dl_rank, dl_port, kv_rank, kv_port, rol
     env["ASCEND_BUFFER_POOL"] = "4:8"
     for k, v in MC_ENV.items():
         env[k] = v
-    args = build_args(role, port, tp, dl_rank, dl_port, kv_rank, kv_port, spec_tokens)
+    args = build_args(role, port, tp, dl_rank, dl_port, kv_rank, kv_port, spec_tokens, use_eager)
     cmd = ["vllm", "serve"] + args
     print("\n[" + name + "] Starting vllm devices=" + devices + " port=" + str(port) + " tp=" + str(tp), flush=True)
     with open(logfile, "w") as log:
@@ -149,13 +152,17 @@ if __name__ == "__main__":
     parser = ap.ArgumentParser(description="PD+MTP Launcher")
     parser.add_argument("--spec", type=int, default=1, choices=[1, 2, 3],
                         help="num_speculative_tokens for MTP (default: 1)")
+    parser.add_argument("--no-eager", action="store_true",
+                        help="Disable enforce_eager in speculative config (enable graph/cudagraph mode)")
     args_p = parser.parse_args()
     spec = args_p.spec
+    use_eager = not args_p.no_eager
 
     os.makedirs(TMP, exist_ok=True)
     apply_patch()
     print("\n" + "=" * 60)
-    print(f"PD+MTP: 1xP(TP8) + 1xD(TP8) spec={spec} with speculative decoding")
+    eager_str = "eager" if use_eager else "graph"
+    print(f"PD+MTP: 1xP(TP8) + 1xD(TP8) spec={spec} {eager_str} with speculative decoding")
     print("=" * 60)
 
     all_procs, all_d_ports = [], []
@@ -166,7 +173,7 @@ if __name__ == "__main__":
     print("\n[1/2] Starting Prefill (NPU " + p_cfg["devices"] + ")...")
     p = launch_vllm(p_cfg["name"], p_cfg["devices"], p_cfg["port"],
                      p_cfg["tp"], p_cfg["dl_rank"], p_cfg["dl_port"],
-                     p_cfg["kv_rank"], 20001, "kv_producer", p_log, spec)
+                     p_cfg["kv_rank"], 20001, "kv_producer", p_log, spec, use_eager)
     all_procs.append(p)
     if not wait_health(p_cfg["port"]):
         print("[ERROR] Prefill failed!")
@@ -181,7 +188,7 @@ if __name__ == "__main__":
         print("\n[2/2] Starting Decode (NPU " + d_cfg["devices"] + ")...")
         d = launch_vllm(d_cfg["name"], d_cfg["devices"], d_cfg["port"],
                          d_cfg["tp"], d_cfg["dl_rank"], d_cfg["dl_port"],
-                         d_cfg["kv_rank"], kv_port, "kv_consumer", d_log, spec)
+                         d_cfg["kv_rank"], kv_port, "kv_consumer", d_log, spec, use_eager)
         all_procs.append(d)
         all_d_ports.append(d_cfg["port"])
 
@@ -194,7 +201,7 @@ if __name__ == "__main__":
             sys.exit(1)
 
     print("\n" + "=" * 60)
-    print(f"PD+MTP spec={spec}: ALL 2 INSTANCES HEALTHY!")
+    print(f"PD+MTP spec={spec} {eager_str}: ALL 2 INSTANCES HEALTHY!")
     print("   Prefill: http://127.0.0.1:8000 (NPU 0-7, TP8)")
     for i, port in enumerate(all_d_ports):
         print("   Decode " + str(i) + ": http://127.0.0.1:" + str(port) + " (NPU 8-15, TP8)")
