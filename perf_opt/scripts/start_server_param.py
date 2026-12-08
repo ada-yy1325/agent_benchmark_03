@@ -20,6 +20,7 @@ os.environ.setdefault("HCCL_BUFFSIZE", "1024")
 os.environ.setdefault("TASK_QUEUE_ENABLE", "1")
 os.environ.setdefault("HCCL_OP_EXPANSION_MODE", "AIV")
 os.environ.setdefault("VLLM_ASCEND_ENABLE_FLASHCOMM1", "1")
+os.environ.setdefault("VLLM_ALLOW_LONG_MAX_MODEL_LEN", "1")  # Required by vLLM 0.23.0 for YaRN > config max_position_embeddings
 
 # ── Parse overrides ──
 parser = argparse.ArgumentParser()
