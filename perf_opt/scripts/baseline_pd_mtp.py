@@ -61,12 +61,7 @@ def build_kv_config(role, rank, kv_port):
 
 
 def build_args(role, port, tp, kv_rank, kv_port, spec_tokens=1):
-    spec_cfg = {
-        "method": "mtp",
-        "num_speculative_tokens": spec_tokens,
-        "enforce_eager": True,
-    }
-    return [
+    args = [
         MODEL, "--host", "0.0.0.0", "--port", str(port),
         "--max-model-len", "133120",
         "--max-num-batched-tokens", "16384",
@@ -75,11 +70,19 @@ def build_args(role, port, tp, kv_rank, kv_port, spec_tokens=1):
         "--trust-remote-code",
         "--max-num-seqs", "128",
         "--gpu-memory-utilization", "0.95",
-        "--speculative-config", json.dumps(spec_cfg, separators=(",", ":")),
         "--kv-transfer-config", build_kv_config(role, kv_rank, kv_port),
         "--additional-config", make_additional_config(),
         "--no-enable-log-requests",
     ]
+    # Only add speculative config for spec > 1 (actual speculative decoding)
+    if spec_tokens > 1:
+        spec_cfg = {
+            "method": "mtp",
+            "num_speculative_tokens": spec_tokens,
+            "enforce_eager": True,
+        }
+        args.extend(["--speculative-config", json.dumps(spec_cfg, separators=(",", ":"))])
+    return args
 
 
 def launch(name, devices, port, tp, kv_rank, kv_port, role, log_path, spec):
