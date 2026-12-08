@@ -78,7 +78,7 @@ def build_args(role, port, tp, kv_rank, kv_port, spec_tokens=1):
         "--speculative-config", json.dumps(spec_cfg, separators=(",", ":")),
         "--kv-transfer-config", build_kv_config(role, kv_rank, kv_port),
         "--additional-config", make_additional_config(),
-        "--disable-log-requests",
+        "--no-enable-log-requests",
     ]
 
 
