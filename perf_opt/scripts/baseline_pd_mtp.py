@@ -12,7 +12,7 @@ from datetime import datetime
 PROJECT = "/inspire/sj-ssd3/project/project-public/s26068/agent_benchmark_test"
 MODEL = PROJECT + "/models/DeepSeek-V4-Flash-w8a8-npu16"
 BENCH_SCRIPT = PROJECT + "/perf_opt/scripts/bench_serving.py"
-TMP = "/tmp/pd_baseline"
+TMP = PROJECT + "/pd_deployment/results/baseline_rescan/logs"
 OUT_DIR = PROJECT + "/pd_deployment/results/baseline_rescan"
 
 MC_ENV = {
@@ -98,7 +98,7 @@ def launch(name, devices, port, tp, kv_rank, kv_port, role, log_path, spec):
     return p
 
 
-def wait_health(port, timeout=600):
+def wait_health(port, timeout=900):
     deadline = time.time() + timeout
     while time.time() < deadline:
         try:
@@ -191,6 +191,12 @@ if __name__ == "__main__":
     launch("prefill_0", "0,1,2,3,4,5,6,7", 8000, 8, 0, 20001, "kv_producer", p_log, spec)
     if not wait_health(8000):
         print("[ERROR] Prefill failed to become healthy!", flush=True)
+        print("[ERROR] Last 30 lines of prefill_0.log:", flush=True)
+        try:
+            tail = subprocess.run(["tail", "-30", p_log], capture_output=True, text=True)
+            print(tail.stdout, flush=True)
+        except Exception:
+            pass
         shutdown()
         sys.exit(1)
 
@@ -199,6 +205,12 @@ if __name__ == "__main__":
     launch("decode_0", "8,9,10,11,12,13,14,15", 8001, 8, 1, 20003, "kv_consumer", d_log, spec)
     if not wait_health(8001):
         print("[ERROR] Decode failed to become healthy!", flush=True)
+        print("[ERROR] Last 30 lines of decode_0.log:", flush=True)
+        try:
+            tail = subprocess.run(["tail", "-30", d_log], capture_output=True, text=True)
+            print(tail.stdout, flush=True)
+        except Exception:
+            pass
         shutdown()
         sys.exit(1)
 
