@@ -19,6 +19,7 @@ os.environ.setdefault("HCCL_INTRA_ROCE_ENABLE", "1")
 os.environ.setdefault("ASCEND_BUFFER_POOL", "4:8")
 os.environ.setdefault("COMBINED_ENABLE", "1")
 os.environ.setdefault("ACL_OP_COMPILER_CACHE_MODE", "enable")
+os.environ["VLLM_ALLOW_LONG_MAX_MODEL_LEN"] = "1"  # Required by vLLM 0.23.0 for YaRN > config max_position_embeddings
 
 spec_cfg = {"num_speculative_tokens": 1, "method": "mtp", "enforce_eager": True}
 additional = json.dumps({
