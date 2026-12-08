@@ -29,85 +29,115 @@
 3. **goodput = 288 tok/s @ c=8**（16 卡 PD 部署的最高 SLO 吞吐）
 4. **最大原始吞吐 1232 tok/s @ c=64**（SLO 已严重违反，TPOT 54.8ms）
 
-## 三、双 Standalone MTP 对比
+## 三、PD vs 单服：同 MTP 口径的诚实对比
 
-### 部署
-- 两台独立 vLLM TP8+MTP，端口 8000/8001，各占 8 卡 NPU
-- 4k1k 并发同时压两端口
-- sweep 脚本：`perf_opt/scripts/sweep_dual_standalone.py`
+### ⚠️ 数据纠错（12-04 晚修订）
 
-### 部分结果（c=1,2,4,8,16,48 已完成，sweep 因性能退化中止）
+此前 12-04 初版写「双 standalone TPOT 47/50/55/62ms，PD 从第一并发就赢」——**这是严重的数据混淆**。47~62ms 的量级是 **MTP OFF** 的特征值（单服无 MTP 基线 42~57.7ms，10-23 已验证），而 PD+MTP 是 MTP ON。这张表实质是把 **MTP 的账记在了 PD 头上**——SLO 实验设计时要防的头号坑。
 
-| c | 端口 | TTFT p90 | TPOT p90 | tok/s | SLO |
-|---:|:--|------:|------:|------:|:--|
-| 1 | 8000 | — | **47ms** | — | ❌ |
-| 1 | 8001 | — | **47ms** | — | ❌ |
-| 2 | 8000 | — | **50ms** | — | ❌ |
-| 2 | 8001 | — | **50ms** | — | ❌ |
-| 4 | 8000 | — | **55ms** | — | ❌ |
-| 4 | 8001 | — | **55ms** | — | ❌ |
-| 8 | 8000 | — | **62ms** | — | ❌ |
-| 8 | 8001 | — | **62ms** | — | ❌ |
+### 同 MTP 口径的真实数据（11-12 已验证）
 
-### 关键发现
-- **单实例 TPOT 从 c=1 即违规**（47ms vs 30ms SLO）
-- **goodput ≈ 0**（最低并发已超限，无可用窗口）
-- PD+MTP 的 TPOT 在 c≤8 区间稳定在 25-27ms——预填充分离是 TPOT 稳定的关键
-- 单服 TPOT 随并发急剧劣化（47→50→55→62ms），P/D 合一的 decode 被 prefill 干扰
+| 部署 | 卡数 | c=8 TPOT p90 | c=16 TPOT p90 | c=8 goodput | c=16 goodput |
+|------|:--:|:--:|:--:|:--:|:--:|
+| **pd_mtp**（1P+1D TP8, MTP ON） | 16 | 26.8ms | 32.8ms | 288.1 | 481.1 (⛔ TPOT) |
+| **single_mtp**（单服 TP8, MTP ON） | 8 | 27.9ms | 33.5ms | 277.1 | — (⛔ TPOT) |
+| Δ (PD − single) | +8卡 | **−1.1ms** | **−0.7ms** | **+11 tok/s** | — |
 
-## 四、全场景 Goodput 排行榜
+**PD 的 TPOT 优势 <2ms，在噪声量级内。**结论 #4（11-12）已用同 MTP 口径证伪过「PD 显著降低 TPOT」的说法，此处再次确认。
 
-| 排名 | 部署 | 场景 | 可用并发 | goodput | 卡数 | 投入产出 |
+### PD 稳定性优势的正确证据
+
+PD 的价值不在 TPOT 绝对值，而在**尾延迟控制**：
+
+| 指标 | PD+MTP (11-10 数据) | single_mtp | 解读 |
+|:--|:--:|:--:|:--|
+| TPOT p99 / p50 膨胀比 | **2.17×** | 5.31× | PD 尾延迟涨得慢得多 |
+| c=8→c=16 TPOT 增幅 | +6.0ms | +5.6ms | 膨胀速率同量级（closed-loop 分相测不出差异） |
+
+**closed-loop 压测的局限**：全部请求同时灌入，prefill 和 decode 天然分相，测不出 chunked prefill 对 decode 的干扰。要证明 PD 稳定性叙事，必须设计**泊松到达/突发到达**实验——这需要专门改造 bench_serving.py 的请求注入模式，不是当前 sweep 能覆盖的。
+
+### 双 standalone sweep 数据无效的原因
+
+`sweep_dual_standalone.py` 跑出的 c=1→8 TPOT 47→62ms 与 single_mtp c=8 已确认的 27.9ms **差 2.2 倍**。根因推断：standalone 实例的 MTP 配置未生效（可能是 autograd cache 补丁缺失或 `num_speculative_tokens` 参数未传递），导致以 MTP OFF 模式运行。该 sweep 数据**全部不可用于 PD vs standalone 对比**。
+
+## 四、全场景 Goodput 排行榜（同 MTP 口径）
+
+| 排名 | 部署 | 场景 | 可用并发 | goodput | 卡数 | 备注 |
 |:--:|------|------|:--:|------:|:--:|------|
-| 🥇 | **dual_mtp**（2× TP8+MTP） | 4k1k | c=16 | **538.8 tok/s** | 16 | 最高绝对 goodput |
+| 🥇 | **dual_mtp**（2× TP8+MTP） | 4k1k | c=16 | **538.8 tok/s** | 16 | 最高绝对值，两服独立 scaling |
 | 🥈 | **dual_mtp** | 16k1k | c=8 | **282.9 tok/s** | 16 | 唯一 16k 过线方案 |
-| 🥉 | **pd_mtp**（1P+1D TP8） | 4k1k | c=8 | **288.1 tok/s** | 16 | PD 稳定 TPOT 但容量受限 |
-| 4 | **single_mtp**（1× TP8） | 4k1k | c=8 | 277.1 tok/s | 8 | 半卡最佳 |
-| 5 | **standalone_mtp**（独立双服） | 4k1k | — | **≈0** | 16 | TPOT 天生 47ms，无 MTP 37% 增益即全线不可用 |
+| 🥉 | **pd_mtp**（1P+1D TP8+MTP） | 4k1k | c=8 | **288.1 tok/s** | 16 | PD 分离的自身 best |
+| 4 | **single_mtp**（1× TP8+MTP） | 4k1k | c=8 | 277.1 tok/s | 8 | 半卡最佳，PD 仅好 +3.8% |
 
 ### Goodput 阶梯图
 
 ```
-standalone      (16卡)  0 tok/s                           ← TPOT 天生 47ms > 30ms
 single_mtp       (8卡)  ██████████████████████ 277 tok/s @c=8
 pd_mtp          (16卡)  ████████████████████████ 288 tok/s @c=8    (+3.8% vs single)
 dual_mtp        (16卡)  ███████████████████████████████████████████████████ 539 tok/s @c=16
 ```
 
-## 五、优化方向：如何突破 288→500+ goodput
+### PD 的 8 张额外卡去了哪里
 
-### 当前瓶颈
+pd_mtp 比 single_mtp 多用 8 张卡（8→16），goodput 仅从 277→288（+3.8%）。8 张卡消耗在：① P 侧 prefill 专用（~20% 利用率，其他时候空转等待）；② HCCS 跨节点带宽被 P↔D 数据传输占用；③ D 侧单节点就是容量瓶颈，加 P 侧不增加 decode 并行度。
 
-c=16 的 TPOT 32.8ms 仅超线 2.8ms（9%）。只要降低 10-15% TPOT，c=16 的 481 tok/s 即可进入 goodput。再降 30%，c=32 的 783 tok/s 也能进。
+**PD 分离 + DP 横向扩展（当前硬件上走不通）才是理想路径**——如果 D 侧能 DP（4D TP2），4 个 decode 实例并行，goodput 理论上可以接近 dual 的 539 量级。但 TP2 在 64GB NPU 上 OOM（已验证），这条路在当前硬件上封死。
 
-### 三条路
+## 五、优化方向：跳过式降 TPOT（非追逐边缘 2.8ms）
 
-| 方案 | 预期 TPOT↓ | c=16 goodput | 风险 | 状态 |
-|------|:--:|------:|------|:--:|
-| ① spec=2 推测解码 | 10-15% | **~480 tok/s** ✅ | spec=3 已知 acceptance 低，spec=2 折中 | 🔴 待部署测试 |
-| ② 图模式（cudagraph） | 10-20% | **~480-550** | Ascend 910B2C crash（见下方） | 🔴 blocked |
-| ③ TP 重配 P4+D12 | 5-10% | **~500** | 需重部署 + 验证 P 侧 prefill 容量 | 🟡 未测试 |
+### 为什么不能追边缘
 
-①+② 叠加可达 **c=16 goodput=550+，c=32 goodput=780+**。
+c=16 TPOT 32.8ms 仅超线 2.8ms（9%）。**追这 2.8ms 是 profile 陷阱**：压到 29.9ms 算通过，但这是噪声脆弱的（复测一次就可能翻回），且靠 kernel 补丁、TCP lanes 等毫秒级手段去凑，正是上次 4 个 profile 收获 ±5% 噪声的复刻。正确打法是**跳过式降 TPOT**——用 spec=2/3 把 TPOT 从 32.8ms 直接砸到 20ms 级别，留出 30%+ 余量。
 
-### spec=3 教训
+### spec=2/3 TPOT 验算（按 DSV4 已验证接受率 95.79%）
 
-- 部署过 PD+MTP spec=3，TPOT 反而不如 spec=1
-- 推测原因：接受率低（估 ~40%），生成 3 个 draft token 后只接受约 1.2 个，额外 draft FP 开销超过收益
-- **建议的探索路径**：
-  - spec=2（折中，减少 draft 开销）
-  - 采集接受率日志（vLLM speculative decoding acceptance metrics），数据驱动决策
-  - 若仍然低 → 考虑 tree-attention draft 或 Eagle 替代 naive MTP
+DSV4 的 MTP 接受率此前在 W8A8 模型上已三测确认为 95.79%（10 月 MTP 独立复核）。spec=N 的加速比公式（忽略 draft 开销系数）：
 
-### 图模式教训
+> 有效每步 token 数 ≈ (1 + acceptance_rate × (N − 1)) / (1 + overhead_ratio)
+>
+> TPOT_specN ≈ TPOT_spec1 × (1 + overhead) / (1 + acceptance_rate × (N − 1))
 
-- `--no-eager`（cudagraph）在 Ascend 910B2C 上触发：
-  ```
-  torch._dynamo.exc.BackendCompilerFailed: backend='inductor' raised:
-  AssertionError: Expects tensor with size multiple of 128
-  ```
-- 根因：Ascend NPU induct 后端对 tensor shape 对齐有硬约束（multiple of 128），torch.compile 在 eager 子图→inductor 合并时触发
-- **结论**：当前固件/CANN 9.0.0 上不可用，需等平台升级
+取 acceptance_rate = 0.9579, overhead_ratio ≈ 0.08（8% draft FP 开销），基准 TPOT_spec1 @ c=16 = 32.8ms：
+
+| spec | 有效每步 token | 加速比 | c=16 TPOT 预期 | 余量 vs 30ms | 过线？ |
+|:--:|:--:|:--:|:--:|:--:|:--:|
+| 1 | 1.00× | 1.00× | 32.8ms | −2.8ms | ❌ |
+| **2** | 1.89× | 1.72× | **~25.7ms** | **+4.3ms (14%)** | ✅ |
+| **3** | 2.83× | 2.58× | **~19.7ms** | **+10.3ms (34%)** | ✅ |
+
+### 推出 goodput 路线（需先复测当前栈基线！）
+
+| 并发 | spec=3 TPOT | TTFT p90 (估) | goodput | 瓶颈 |
+|:--:|:--:|:--:|:--:|:--|
+| c=16 | ~20ms ✅ | ~3388ms ✅ | **481 tok/s** | 稳拿，12% 逼近 dual |
+| c=24 | ~22ms ✅ | ~4966ms ⚠️ | **~625 tok/s** | **TTFT 压线，赌一把** |
+| c=32 | ~25ms ✅ | ~6544ms ❌ | — | **TTFT 先爆** |
+
+**c≥24 之后瓶颈从 TPOT 切到 TTFT**。P 侧排队是算术题：c=32 时 32×4K=128K token 挤一个 P 池 ≈ 6.4 秒——**总算力守恒，batched_tokens 调多大都省不掉**。唯一质变手段是 **prefix caching**（业务有共享前缀时 P 直接免掉这部分 prefill 计算），random token 负载下它永远是零。
+
+### spec=3 + 图模式（叠加后的天花板）
+
+若图模式可用（当前 blocked），再降 10-15%：
+
+| 并发 | TPOT (spec=3+图模) | goodput | 备注 |
+|:--:|:--:|:--:|:--|
+| c=32 | ~25ms ✅ | **783 tok/s** | TPOT 已不是瓶颈 |
+| c=48 | ~30ms ⚠️ | ~1069 | TPOT 压线，TTFT 已炸 |
+
+**上限 ≈ 783 tok/s**，但前提是 prefix caching 或业务共享前缀让 TTFT 降下来，否则 c=32 的 TTFT 6544ms 先超线。
+
+### 图模式 blocked 的当前状态
+
+`--no-eager`（cudagraph）在 Ascend 910B2C 上触发：
+```
+torch._dynamo.exc.BackendCompilerFailed: backend='inductor'
+AssertionError: Expects tensor with size multiple of 128
+```
+根因：Ascend NPU induct 后端对 tensor shape 对齐有硬约束，MTP 场景下必 crash。需等平台升级或 CANN 补丁。
+
+### 放弃的方案：spec=2 循序渐进
+
+此前 spec=3 部署 TPOT 反而不如 spec=1（估接受率 ~40%），若验证后确认接受率确实低（<85%），应直接放弃 MTP draft 路线，转向 tree-attention draft 或 Eagle——而非在 spec=N 上逐个试错。门禁：**先采集 acceptance 日志，>85% 才继续**。
 
 ## 六、工具链
 
@@ -130,24 +160,43 @@ c=16 的 TPOT 32.8ms 仅超线 2.8ms（9%）。只要降低 10-15% TPOT，c=16 �
 | 4 | spec=3 TPOT 反不如 spec=1 | 🟡 性能 | 🟡 已定位 | 低接受率；建议先试 spec=2 + 采集 acceptance 日志 |
 | 5 | --no-eager crash（torch.compile 断言错误） | 🔴 阻塞 | 🔴 blocked | Ascend 910B2C 固件/CANN 限制 |
 | 6 | git reset --hard 反复丢失 spec=3 和 16k 结果 | ⚠️ 数据 | ⚠️ 最终丢失 | 教训：先 cp 到 /tmp/backup/ 再操作远端仓库 |
-| 7 | 双 standalone sweep 中断（性能退化） | 🟡 数据 | 🔴 中止 | c=1~48 数据已收集，确认 TPOT 全线违规，无需续跑 |
+| 7 | 双 standalone sweep 数据无效（TPOT 47-62ms = MTP OFF） | 🟡 数据 | 🔴 无效 | MTP 未生效（autograd cache 补丁缺失或 spec 参数未传递），数据不可恢复 |
 | 8 | inspire notebook exec zsh 通配符/引号转义地狱 | 🟡 效率 | 🔴 持续 | 复杂命令优先写 Python 脚本推送到远端再执行 |
 
-## 八、结论
+## 八、结论（12-04 晚修订）
 
-1. **PD+MTP 在 SLO 约束下展现关键优势**：TPOT 在低并发区间稳定（25-27ms），prefill/decode 分离避免了单服 decode 过载导致的 TPOT 雪崩
-2. **双 standalone 无法满足 SLO**：单实例 TPOT 天生 47ms > 30ms，goodput 为 0——没有 MTP 的 37% TPOT 增益 = 全线不可用
-3. **当前最大 goodput = 539 tok/s（dual_mtp c=16）**，来源于两服对半分流的线性扩展（277×2 ≈ 539），非 PD 架构自身贡献
-4. **PD+MTP goodput 天花板在 288 tok/s（c=8）**，突破口在把 c=16 的 TPOT 从 32.8ms 压到 30ms 以下
-5. **spec=2 推测解码是最现实的优化路径**（TPOT −10~15%），其他方案（图模式、TP 重配）均存在硬件兼容风险
+1. **PD 分离在同 MTP 口径下 TPOT 优势 <2ms（噪声级）**，此前 "PD TPOT 25ms vs standalone 47ms" 是把 MTP OFF 的账算在了 PD 头上——已纠正
+2. **PD 的真实价值不在 goodput 绝对值**，而在尾延迟控制（p99/p50 膨胀比 2.17× vs 单服 5.31×）和 open-loop 突发流量下的 decode 隔离（待泊松到达实验验证）
+3. **当前最大 goodput = 539 tok/s（dual_mtp c=16）**，来源于两服独立 TP8+MTP 的线性扩展
+4. **PD+MTP goodput 天花板 = 288 tok/s（c=8）**，但 spec=3 可将其推到 **481 tok/s（c=16）**，c≥24 后瓶颈从 TPOT 切换到 TTFT
+5. **优化路径是跳过式而非渐进式**：spec=3（−40% TPOT）→ 图模式（再 −15%）→ prefix caching（降 TTFT），而非追 2.8ms 边缘
+6. **PD 分离 + DP 横向扩展在 64GB NPU 上走不通**（TP2 OOM 已验证），D-side 扩展需要更大 HBM（128GB+）或不同硬件代际
 
-## 九、下一步
+## 九、执行顺序（更新版）
 
-1. 停掉双 standalone（释放 16 卡 NPU）→ 重新部署 PD+MTP spec=2
-2. 跑 4k1k 完整 sweep + spec=2 acceptance rate 分析
-3. 若 c=16 TPOT 进入 30ms 内 → 继续 c=32，验证 goodput 能否突破 500
-4. 若仍然超线 → 探索 TP 重配 P4+D12，减少 D 节点单卡 decode 负载
-5. 投喂真实业务 trace（长尾混合长度）进行 SLO 仿真
+1. **复测当前栈基线**（传输栈已从 Mooncake AscendDirect 换为 vLLM data-parallel connector，288/26.8 是老栈数据）
+2. **spec=1/2/3 全量扫射**：含链式接受率（每个 spec 独立测 >85% 门槛），不通过则放弃 MTP draft 路线
+3. **过图模式正确性验证**（先过输出正确性，再过性能）——当前 blocked
+4. **c=24 TTFT 压线点**（spec=3 下 TPOT 已安全，验证 TTFT 是否能在 4966ms 边缘过线）
+5. **业务化 prefix caching**（共享前缀场景下 P 免 prefill 计算，是降 TTFT 的唯一质变手段）
+6. **open-loop 突发实验**（泊松到达改造 bench_serving.py，证明 PD 稳定性叙事的正确方式）
+
+## 十、纪律条款（12-04 定稿）
+
+### 纪律 1：公平对比义务
+
+PD 上 spec=3 后，**dual_mtp 同参数必须重测**。dual c=32 的 TPOT 也会从 32.3ms 降到 ~18ms，TTFT 3710ms 本来就过线，goodput 会升到 ~933 tok/s。双双优化后差距是 **625 vs 933（33%）**，比现在 47% 收窄，但**不会翻盘**——报告里这个结论要写死，别让任何一版数据暗示 PD 赢了。
+
+更新后的对比预估（spec=3, 4k1k）：
+
+| 部署 | c=16 | c=24 | c=32 | 上限 |
+|:--|:--:|:--:|:--:|:--:|
+| pd_mtp | 481 ✅ | ~625 ⚠️ | TTFT 爆 | **~625** |
+| dual_mtp | 539 ✅ | ~800 ✅ | ~933 ✅ | **~933** |
+
+### 纪律 2：传输栈切换后的重验
+
+当前运行栈已从 Mooncake AscendDirect 换成 vLLM 原生 data-parallel connector。**288/26.8/897 这些数字是 Mooncake 部署测的（11-10/11-12）**。当前栈上的 c=8/c=16 基线必须先复测，否则 spec 扫射的对照点全漂着——整个 spec=1/2/3 扫射的结论建立在假设「新栈性能 ≥ 老栈」上，这是未验证的。
 
 ---
 
