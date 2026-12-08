@@ -84,15 +84,22 @@ def build_args(role, port, tp, kv_rank, kv_port, spec_tokens=1):
 
 def launch(name, devices, port, tp, kv_rank, kv_port, role, log_path, spec):
     cmd = build_args(role, port, tp, kv_rank, kv_port, spec)
-    env = os.environ.copy()
+    env = {}
+    # Only set essential env vars, skip all color/profile vars that break shell
     env["ASCEND_RT_VISIBLE_DEVICES"] = devices
     env["RAY_DEDUP_LOGS"] = "0"
     env.update(MC_ENV)
-    env_str = " ".join(f"{k}={v}" for k, v in env.items())
-    full_cmd = f"{env_str} python3 -m vllm.entrypoints.openai.api_server {' '.join(cmd)}"
+    # Also inherit critical system env
+    for k in ["PATH", "LD_LIBRARY_PATH", "PYTHONPATH", "HOME", "USER",
+              "HCCL_CONNECT_TIMEOUT", "HCCL_EXEC_TIMEOUT",
+              "ASCEND_HOME_PATH", "ASCEND_TOOLKIT_HOME", "ASCEND_OPP_PATH",
+              "ASCEND_AICPU_PATH", "LD_PRELOAD"]:
+        if k in os.environ:
+            env[k] = os.environ[k]
+    full_cmd = ["python3", "-m", "vllm.entrypoints.openai.api_server"] + cmd
     print(f"[{name}] DEVICES={devices} PORT={port} role={role} spec={spec}", flush=True)
     with open(log_path, "w") as log:
-        p = subprocess.Popen(full_cmd, stdout=log, stderr=subprocess.STDOUT, shell=True)
+        p = subprocess.Popen(full_cmd, stdout=log, stderr=subprocess.STDOUT, env=env)
     print(f"[{name}] PID={p.pid}", flush=True)
     ALL_PROCS.append(p)
     return p
