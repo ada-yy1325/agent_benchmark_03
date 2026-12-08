@@ -87,6 +87,7 @@ def launch(name, devices, port, tp, kv_rank, kv_port, role, log_path, spec):
     env = {}
     # Only set essential env vars, skip all color/profile vars that break shell
     env["ASCEND_RT_VISIBLE_DEVICES"] = devices
+    env["VLLM_ALLOW_LONG_MAX_MODEL_LEN"] = "1"
     env["RAY_DEDUP_LOGS"] = "0"
     env.update(MC_ENV)
     # Also inherit critical system env
