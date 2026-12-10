@@ -1,4 +1,56 @@
-# 2026-12-04 — Goodput 汇总 & 优化方向分析
+# 2026-12-10 — 战略定调：重新制定 Phase 0-5 执行计划（含止损条件）
+
+## 一、总判断
+
+基于完整历史数据复盘（logbook 全量），确认两个战略纠偏：
+
+### 纠偏 1：PD 在 goodput 上永远赢不了 dual（物理定律）
+
+- dual = 2×TP8 线性聚合，PD = 把一半卡分给 prefill
+- D 侧 8 卡 decode 和单服同一面墙，P 侧单池排队是算术守恒
+- "把 PD 做好"的正确定义不是 goodput 超过 dual，而是：
+  - **goodput 尽量逼近**（spec=3 后 481~625 vs dual 933，差距收窄到 33%）
+  - **把 PD 真正赢的地方证明出来**：尾延迟/稳定性（p99 膨胀比 2.17× vs 5.31×）+ open-loop 突发 TTFT 隔离
+  - **泊松实验应该提前**（原放在"远期"是错的）——它是 PD 故事的核心论据
+
+### 纠偏 2：spec=3 老栈失败不能外推到新栈
+
+- 老栈 spec=3 失败混杂了 enforce_eager Python 开销
+- 推测接受率 ~40% 与 spec=1 实测 95.79% 的链式推算 3.75 严重矛盾
+- 新栈有编译补丁+图模式，条件完全不同
+- **Phase 0 接受率探针是第一门禁**，不能盲目全量扫
+
+## 二、PD 优化的完整打法（三层）
+
+| 层次 | 内容 | 状态 |
+|:--|:--|:--|
+| 参数层 | block_size / flashcomm / gpu_mem / batched_tokens | **已证死路**（±5% 噪声），不再碰 |
+| 策略层 | spec=3 降 TPOT → 可用并发 c=8→c=16/24 → goodput 288→481/625 | 当前主线，门禁=接受率 |
+| 架构层 | ① Hybrid（MooncakeHybridConnector）② prefix caching | 未执行，Hybrid 给 1 天 timebox |
+
+## 三、新执行计划（Phase 0-5，含止损）
+
+| Phase | 内容 | 止损/门禁 |
+|:--|:--|:--|
+| **0** | **接受率探针**：单服 TP8+MTP spec=3，c=4，32 请求，从 vLLM /metrics 解析链式接受率 | 期望 token/步 ≥3.0 → 全量扫；2.5~3.0 → 缩到 c=8/16；<2.5 → spec 路线判死 |
+| **1** | 新栈基线复测：single/PD/dual spec=1 × c=8/16 | 偏差 >10% 需查因 |
+| **2** | PD spec=3 sweep：4K c=8/16/24；16K c=1/2/4 | 每点吞吐自洽检查 |
+| **3** | dual spec=3 同参数重测 | 公平对比义务 |
+| **4** | Hybrid 探针：2×TP8 MooncakeHybridConnector，1 天 timebox | 跑通即成功 |
+| **5** | open-loop 实验：泊松到达改造 bench_serving | PD 价值核心论据 |
+
+## 四、纪律条款
+
+- 所有数字 temp=0/seed=42
+- 发现口径可疑（TPOT 与吞吐反推矛盾 >10%）立即停下回报
+- PD vs dual 对比必须同 spec 口径
+- 每个 Phase 完成后做镜像快照（第三次环境丢失后的强制动作）
+
+## 五、新增资产
+
+| 文件 | 用途 |
+|:--|:--|
+| `perf_opt/scripts/phase0_accept_probe.py` | Phase 0 接受率探针（含链式接受率求解、门禁决策） |
 
 ## 一、背景
 
