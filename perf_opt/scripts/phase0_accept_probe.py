@@ -157,7 +157,7 @@ export ACL_OP_COMPILER_CACHE_MODE=enable
 export ACL_OP_COMPILER_CACHE_DIR=/tmp/_aclopcache_phase0
 
 echo "=== PHASE 0: spec={spec_N} ==="
-python3 {shlex.quote(launcher)} --mode single --spec {spec_N} --no-eager \\
+python3 {shlex.quote(launcher)} --mode single --spec {spec_N} \\
     2>&1 | tee {shlex.quote(logfile)}
 """
     script_path = f"{TMP}/launch_spec{spec_N}.sh"
