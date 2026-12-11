@@ -85,7 +85,8 @@ def run_bench_via_proxy(port, case_id, concurrency,
         f"--model-dir {shlex.quote(MODEL)} "
         f"--input-len {input_len} --output-len {output_len} "
         f"--concurrency {concurrency} --num-requests {num_requests} "
-        f"--case-id {case_id} --out {shlex.quote(json_path)}"
+        f"--case-id {case_id} --out {shlex.quote(json_path)} "
+        f"--npu-stats {shlex.quote(TMP)}/{case_id}_npu.csv"
     )
     print(f"  [{case_id}] c={concurrency} n={num_requests}", flush=True)
     p = subprocess.run(["bash", "-c", cmd], capture_output=True,
