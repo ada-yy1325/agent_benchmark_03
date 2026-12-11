@@ -1,18 +1,14 @@
-# 2026-12-11 — Phase 0-3 执行结果：数据并行栈 spec=1/3 全量扫描
+# 2026-12-11 — Phase 0-3 执行全记录（数据并行栈 spec=1/3 全量扫描）
 
 ## 执行摘要
 
-| Phase | 内容 | 状态 | 结果 |
+| Phase | 内容 | 状态 | 关键数字 |
 |:--|:--|:--:|:--|
-| **1** | 新栈 baseline spec=1 | ✅ | single c=8: 281.8 tok/s; dual c=8: 321.5+338.7; dual c=16: 569.8+592.5 |
-| **0** | 接受率探针 spec=3 | ✅ GO_REDUCED | 2.96 tok/step, 65.3% accept rate → dual spec=3 c=8/16 |
-| **2** | PD spec sweep | ❌ 跳过 | MooncakeTransferEngine AscendStore 在 0.23.0 上不可用 |
-| **3** | dual spec=3 c=8/16 | ✅ | c=8: 258.17 tok/s; c=16: 448.13 tok/s |
-
-## Phase 1 — Baseline (spec=1, data‑parallel connector, 4k1k)
-
-| Config | TTFT p90 | TPOT p90 | Throughput | NPU 0-7 HBM | NPU 8-15 HBM |
-|---|---|---|---|---|---|
+| 1 | baseline spec=1 | ✅ | dual c=8: 660 tok/s; c=16: 1162 tok/s |
+| 0 | 接受率探针 spec=3 | ✅ GO_REDUCED | P1=93.75% P2=81.25% P3=55.0% mean=2.96 |
+| 2 | PD spec sweep | ❌ | MooncakeTransferEngine AscendStore 不可用 |
+| 3 | dual spec=3 c=8/16 | ✅ | c=8: 258.17 tok/s; c=16: 448.13 tok/s |
+---|---|---|---|---|---|
 | single c=8 | — | — | **281.8 tok/s** | 60.0 GB | — |
 | dual c=8 (svr A) | 2116ms | 29.83ms | **321.5 tok/s** | 60.0 GB | 55.5 GB |
 | dual c=8 (svr B) | 902ms | 25.44ms | **338.7 tok/s** | — | — |
@@ -31,41 +27,120 @@ Mean acceptance length: 2.96 tok/step → GO_REDUCED (2.5~3.0)
 
 ## Phase 2 — PD spec sweep
 
-❌ MooncakeTransferEngine + AscendStore 不可用 (transfer_engine return -1, ADXL reject). PD 分离在当前数据并行栈上不通。
+❌ MooncakeTransferEngine + AscendStore 不可用 (transfer_engine return -1, ADXL reject)。PD 分离在当前数据并行栈上不通。详见第九节 Bug 5。
 
-## Phase 3 — Dual spec=3 (2×TP8 standalone, enforce_eager, 4k1k, svr A only)
+## 六、Phase 3 — Dual spec=3（2×TP8, enforce_eager, 4k1k, 仅测 svr A）
+
+脚本: `dual_spec3_bench.py` + `launch_standalone_mtp.py --spec 3`。
+
+### 6.1 第一次 — NPU 显存泄漏 OOM 🔴
+
+server0 engine core 初始化 crash:
+```
+Worker: Free memory on device (5.34/60.96 GiB) < desired (0.9, 54.86 GiB)
+```
+**根因**: Phase 0 probe 的 vLLM 子进程残留（tmux kill-session 不杀子进程），占 NPU 0-7 ~55 GB。
+**假阳性**: vLLM `/health` 返回 200（只看 API server 不看 engine core）→ bench 全部 ConnectError。
+
+crash 时间线:
+1. 14:19:38 - API server 启动，health check 返回 200
+2. 14:19:47 - WorkerProc 报 Free memory too low
+3. 14:19:51 - 全部 8 个 Worker 初始化失败
+4. 14:20:52 - wait_for_engine_startup 超时 → RuntimeError: Engine core initialization failed
+5. server1 照常启动（NPU 8-15 未被 Phase 0 占用）→ 假阳性
+
+### 6.2 第二次 — pkill 误杀 bridge 🔴
+
+- `pkill -9 -f vllm` → bridge 被 SIGKILL（bridge argv 包含完整远程命令 → `vllm` 子串匹配）
+- `pkill -f "vllm serve"` → 同上，SIGTERM → exit 143
+- **铁律**: `pkill -f` 在 `inspire notebook exec` 中极其危险！**绝不**在远程命令中嵌入含 `vllm` 字串的 kill 命令
+
+### 6.3 解决方案 — `_kill_vllm.py` 工具（commit eb56571）
+
+- `pgrep -f 'vllm serve'` 在目标机器获取 PID（不匹配 bridge）
+- `os.kill(pid, SIGKILL)` 精确杀死
+- 幂等：ProcessLookupError 捕获忽略
+
+### 6.4 第三次 — 成功 ✅
+
+```
+14:37  pull + kill_vllm + tmux phase3 启动
+14:40  server0 HEALTHY (NPU 0-7, :8000) [~3 min]
+14:49  server1 HEALTHY (NPU 8-15, :8001) [~9 min, cold cache]
+14:49  BOTH HEALTHY → warmup c=2 n=8
+14:50  c=8 benchmark: 258.17 tok/s ✅
+14:55  c=16 benchmark: 448.13 tok/s ✅
+```
+
+**server1 慢的原因** (9 min vs 3 min): NPU 8-15 的 CANN opp/ 动态编译缓存冷启动。
+Phase 0 probe 只用过 NPU 0-7。spec=3 的 MTP head draft FP 需额外编译 kernel → 首次启动慢。
+
+### 6.5 Benchmark 结果（仅压 svr A :8000）
 
 | Config | TTFT p90 | TPOT p90 | Throughput | Mean accept | Accept rate |
 |---|---|---|---|---|---|
 | dual c=8 | 2083.62ms | 31.76ms | **258.17 tok/s** | 3.17 | 72.4% |
 | dual c=16 | 3181.23ms | 37.03ms | **448.13 tok/s** | 2.83 | 61.2% |
 
-## spec=1 vs spec=3 对比
+NPU HBM: svr A 63.28 GB (99%), svr B 59.72 GB (93%)。spec=3 比 spec=1 多 ~3.5 GB/models。
 
-| Config | spec=1 Thr. | spec=3 Thr. | Δ |
-|---|---|---|---|
-| dual c=8 (per svr) | 321.5 tok/s | 258.17 tok/s | −19.7% |
-| dual c=16 (per svr) | 569.8 tok/s | 448.13 tok/s | −21.4% |
+## 七、spec=1 vs spec=3 最终对比
 
-**spec=3 在 4k1k workload 上吞吐不如 spec=1**：① prompt 占 80% token 流量，spec 仅加速生成；② MTP head overhead 抵消 accepted token 收益；③ NPU 上 TPOT 不降反略涨（29.83→31.76ms, c=8 draft FP 开销）。
+| Config | spec=1 Thr | spec=3 Thr | Δ | spec=1 TPOT | spec=3 TPOT |
+|---|---|---|---|---|---|
+| dual c=8 | 321.5 tok/s | 258.17 tok/s | **-19.7%** | 29.83ms | 31.76ms |
+| dual c=16 | 569.8 tok/s | 448.13 tok/s | **-21.4%** | 42.59ms | 37.03ms |
 
-## NPU HBM
+**spec=3 在 4k1k 更慢原因**: ①prompt 占 80% token → spec 仅加速 20% 生成部分 ②MTP draft FP overhead 推高 TPOT ③P3=39% far below P1=94% ④老栈预期 2.58× 基于 95.79% accept，实测 65%。
 
-NPU 0-7 (spec=3): 63.3 GB (99%) / NPU 8-15: 59.7 GB (93%). spec=3 比 spec=1 多 ~3.5 GB/models.
+## 八、5 个 bug 与解决方案（完整版）
 
-## 结果文件
+### Bug 1: NPU 显存泄漏（🔴 阻塞 Phase 3 首次）
+- **症状**: server0 Worker OOM: free=5.34 GB, need=54.86 GB
+- **根因**: Phase 0 probe 的 vLLM 子进程残留，tmux kill-session 不杀 EngineCore/Worker 子进程
+- **检测**: `npu-smi info -t usages -i 0` + `ps aux | grep vllm`
+- **解决**: `_kill_vllm.py`（pgrep 获取 PID + os.kill 精确清理）
 
-- Baseline: `perf_opt/results/baseline_new/`
-- Phase 0: `perf_opt/results/accept_probe/`
-- Phase 3: `perf_opt/results/dual_spec3/`
+### Bug 2: pkill -f vllm 误杀 bridge（🔴 阻塞远程操作）
+- **症状**: `pkill -9 -f vllm` 执行后 CLI 立即断开
+- **根因**: `inspire notebook exec` 的 bridge 进程（host_cmd.py）argv 包含完整远程命令，"vllm" 子串被 pkill 匹配 → bridge 被 SIGKILL
+- **尝试的失败方案**: `pkill -f "vllm serve"` 同样失败（字符串仍匹配 bridge）
+- **解决**: 不使用 pkill，改用 pgrep + os.kill（已写为 `_kill_vllm.py` 工具脚本）
+- **铁律**: **绝不**在 `inspire notebook exec` 命令中嵌入含 `vllm` 字串的 `pkill`/`killall` 命令
 
-## 已踩坑
+### Bug 3: vLLM health check 假阳性（🟡 数据完整性）
+- **症状**: dual_spec3_bench.py bridge 报告 "ALL HEALTHY!"，但 bench_serving 全部 ConnectError
+- **根因**: vLLM `/health` 端点只看 API server（HTTP 200），不检测 engine core 是否正常运行。engine core 是异步 multiprocessing 初始化
+- **解决**: 清理 NPU 显存后重启
+- **预防**: wait_health 轮询时应同时 grep 目标 vLLM 日志中的 `ERROR` / `FATAL` / `RuntimeError`
 
-1. NPU 显存泄漏: Phase 0 probe 遗留 vLLM 进程占 NPU 0-7 ~55 GB
-2. pkill -f vllm 误杀 bridge → 用 `_kill_vllm.py` 安全清理
-3. health check 只看 API server (200) 不看 engine core
-4. spec=3 engine core 初始化比 spec=1 慢 (server1 ~9min cold cache)
+### Bug 4: spec=3 engine core 冷启动慢（🟡 效率）
+- **症状**: server1 (NPU 8-15) 初始化需 9 min，server0 (NPU 0-7) 只需 3 min
+- **根因**: NPU 8-15 从未运行过 spec=3 MTP → CANN opp/ 动态编译缓存全冷。spec=3 的 MTP head forward 需要额外编译 drafts 的 kernel
+- **预防**: wait_health timeout 应 ≥ 1800s (30 min)；可考虑先跑一次性短生命期 vLLM 填充缓存
 
+### Bug 5: MooncakeTransferEngine AscendStore 不可用（🔴 永久，Phase 2 放弃）
+- **症状**: PD launch 后 D 侧 prompt throughput = 0，KV transfer 日志 `returned -1`
+- **根因**: ADXL 设备库拒绝重叠注册 (103900 E19999)，与 10 月已知问题完全同源。数据并行栈的 kv_connector 路径对 P+D 分离不可用
+- **解决**: 放弃 PD 分离，全面转向 standalone dual (2×TP8)
+
+## 九、新增资产
+
+| 文件 | 用途 | commit |
+|:--|:--|:--|
+| `phase0_accept_probe.py` | Phase 0 接受率探针（链式接受率求解 + 门禁决策） | pre-session |
+| `dual_spec3_bench.py` | Phase 3 dual spec=3 benchmark（--npu-stats 参数修复） | patched |
+| `_kill_vllm.py` | 安全清理 vLLM 进程（pgrep + os.kill，不误杀 bridge） | eb56571 |
+| `results/dual_spec3/*.json` | Phase 3 完整结果（c=8 + c=16） | d93b2ed |
+| `results/baseline_new/*.json` | Phase 1 基线（single c=8 + dual c=8/16） | pre-session |
+| `results/accept_probe/*.json` | Phase 0 探针结果 | pre-session |
+
+## 十、后续方向
+
+1. standalone dual (2×TP8) 是当前最优可行部署: 16 卡线性扩展，无传输开销
+2. spec=3 在 4k1k prompt 主导负载上无吞吐收益（-19~21%），但在长输出场景（如 512 prompt + 4K output）可能有效
+3. Phase 4 (Hybrid TP+DP) 和 Phase 5 (Open-loop 泊松到达) 待排期
+4. 图模式仍 blocked (Ascend inductor requires tensor size multiple of 128, torch.compile crash)
 ---
 
 ## 一、总判断
