@@ -69,7 +69,8 @@ def run_bench(port, case_id, concurrency, input_len=4096, output_len=1024,
         f"--model-dir {shlex.quote(MODEL)} "
         f"--input-len {input_len} --output-len {output_len} "
         f"--concurrency {concurrency} --num-requests {num_requests} "
-        f"--case-id {case_id} --out {shlex.quote(json_path)}"
+        f"--case-id {case_id} --out {shlex.quote(json_path)} "
+        f"--npu-stats {shlex.quote(TMP)}/{case_id}_npu.csv"
     )
     print(f"  [{case_id}] c={concurrency} n={num_requests}", flush=True)
     p = subprocess.run(["bash", "-c", cmd], capture_output=True,
