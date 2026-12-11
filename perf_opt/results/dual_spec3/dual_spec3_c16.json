@@ -1,0 +1,42 @@
+{
+  "case_id": "dual_sp3_c16",
+  "input_len": 4096,
+  "output_len": 1024,
+  "concurrency": 16,
+  "temperature": 0.0,
+  "ignore_eos": true,
+  "seed": 42,
+  "planned_requests": 64,
+  "successful_requests": 64,
+  "failed_requests": 0,
+  "wall_time_s": 146.245,
+  "total_input_tokens": 262144,
+  "total_output_tokens": 65536,
+  "output_tokens_per_s": 448.13,
+  "total_tokens_per_s": 2240.63,
+  "ttft_ms": {
+    "p50": 494.14,
+    "p90": 3181.23,
+    "p99": 3931.92,
+    "mean": 1055.34
+  },
+  "tpot_ms": {
+    "p50": 30.3,
+    "p90": 37.03,
+    "p99": 46.26,
+    "mean": 30.11
+  },
+  "e2e_ms": {
+    "p50": 31934.1,
+    "p99": 48124.19
+  },
+  "success_rate": 1.0,
+  "peak_hbm_mb_per_npu": [
+    63318, 63290, 63284, 63280, 63279, 63279, 63280, 63279,
+    59732, 59726, 59723, 59722, 59727, 59720, 59722, 59723
+  ],
+  "avg_output_tokens_per_request": 1024.0,
+  "fallback_to_text": false,
+  "timestamp": "2026-12-11T14:50:13.547548",
+  "errors": []
+}
