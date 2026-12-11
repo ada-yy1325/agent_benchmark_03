@@ -1,0 +1,42 @@
+{
+  "case_id": "dual_baseline_c16_a",
+  "input_len": 4096,
+  "output_len": 1024,
+  "concurrency": 8,
+  "temperature": 0.0,
+  "ignore_eos": true,
+  "seed": 42,
+  "planned_requests": 64,
+  "successful_requests": 64,
+  "failed_requests": 0,
+  "wall_time_s": 230.273,
+  "total_input_tokens": 262144,
+  "total_output_tokens": 65536,
+  "output_tokens_per_s": 284.6,
+  "total_tokens_per_s": 1423.01,
+  "ttft_ms": {
+    "p50": 405.85,
+    "p90": 933.7,
+    "p99": 2159.35,
+    "mean": 623.87
+  },
+  "tpot_ms": {
+    "p50": 26.93,
+    "p90": 28.33,
+    "p99": 32.07,
+    "mean": 27.27
+  },
+  "e2e_ms": {
+    "p50": 28075.18,
+    "p99": 33639.96
+  },
+  "success_rate": 1.0,
+  "peak_hbm_mb_per_npu": [
+    61522, 61494, 61486, 61481, 61481, 61481, 61482, 61481,
+    61489, 61482, 61481, 61481, 61483, 61479, 61480, 61482
+  ],
+  "avg_output_tokens_per_request": 1024.0,
+  "fallback_to_text": false,
+  "timestamp": "2026-12-11T12:49:52.218766",
+  "errors": []
+}
