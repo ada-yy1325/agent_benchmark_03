@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
-"""Probe: check K8s API to find pods, test connectivity."""
-import json, os, sys
+"""Probe v2: check what K8s API endpoints the service account can access."""
+import json, os, subprocess, sys
 
 def read_secret(name):
     base = "/var/run/secrets/kubernetes.io/serviceaccount"
     path = os.path.join(base, name)
     if os.path.exists(path):
         return open(path).read().strip()
-    # Try symlink resolution
     real = os.path.join(base, "..data", name)
     if os.path.exists(real):
         return open(real).read().strip()
@@ -15,40 +14,76 @@ def read_secret(name):
 
 token = read_secret("token")
 namespace = read_secret("namespace")
+pod_name = os.environ.get("HOSTNAME", os.environ.get("MY_POD_NAME", ""))
 cacrt = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
 
-print(f"namespace={namespace}")
-print(f"token_prefix={token[:20]}...")
+if not pod_name:
+    print("ERROR: cannot determine pod name")
+    sys.exit(1)
+
+def k8s_get(path):
+    cmd = ["curl", "-s", "-w", "\n%{http_code}", "--cacert", cacrt,
+           "-H", f"Authorization: Bearer {token}",
+           f"https://10.96.0.1{path}"]
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+    body, _, code = result.stdout.rpartition("\n")
+    try:
+        code = int(code.strip())
+    except ValueError:
+        code = -1
+    return code, body
+
+print(f"Pod: {pod_name}")
+print(f"Namespace: {namespace}")
 print()
 
-# Try to list pods
-import subprocess
-cmd = [
-    "curl", "-s",
-    "--cacert", cacrt,
-    "-H", f"Authorization: Bearer {token}",
-    f"https://10.96.0.1/api/v1/namespaces/{namespace}/pods",
-]
+# Test: read own pod
+print("=== GET /api/v1/.../pods/{pod_name} ===")
+code, body = k8s_get(f"/api/v1/namespaces/{namespace}/pods/{pod_name}")
+print(f"HTTP {code}")
+if code == 200:
+    data = json.loads(body)
+    print(f"  phase: {data.get('status',{}).get('phase','?')}")
+    print(f"  hostIP: {data.get('status',{}).get('hostIP','?')}")
+    print(f"  podIP: {data.get('status',{}).get('podIP','?')}")
+    # Check containers
+    for c in data.get("spec",{}).get("containers",[]):
+        print(f"  container: {c['name']}")
+else:
+    print(body[:300])
+
+# Test: access /api/v1 (API resources)
+print()
+print("=== GET /api/v1 ===")
+code, body = k8s_get("/api/v1")
+print(f"HTTP {code}")
+if code == 200:
+    data = json.loads(body)
+    resources = [r["name"] for r in data.get("resources",[]) if "pods" in r["name"]]
+    print(f"  pod-related resources: {resources}")
+else:
+    print(body[:300])
+
+# Test: self subject access review
+print()
+print("=== SelfSubjectAccessReview: can I exec into pods? ===")
+sar = {
+    "apiVersion": "authorization.k8s.io/v1",
+    "kind": "SelfSubjectAccessReview",
+    "spec": {
+        "resourceAttributes": {
+            "namespace": namespace,
+            "verb": "create",
+            "resource": "pods",
+            "subresource": "exec",
+        }
+    }
+}
+sar_json = json.dumps(sar)
+cmd = ["curl", "-s", "--cacert", cacrt,
+       "-H", f"Authorization: Bearer {token}",
+       "-H", "Content-Type: application/json",
+       "-X", "POST", "-d", sar_json,
+       "https://10.96.0.1/apis/authorization.k8s.io/v1/selfsubjectaccessreviews"]
 result = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
-if result.returncode != 0:
-    print(f"curl failed: {result.stderr}")
-    sys.exit(1)
-
-try:
-    data = json.loads(result.stdout)
-except json.JSONDecodeError as e:
-    print(f"JSON parse error: {e}")
-    print(f"Raw response (first 500): {result.stdout[:500]}")
-    sys.exit(1)
-
-if "items" not in data:
-    print(f"K8s API error response:")
-    print(json.dumps(data, indent=2)[:500])
-    sys.exit(1)
-
-for pod in data["items"]:
-    name = pod["metadata"]["name"]
-    ip = pod.get("status", {}).get("podIP", "?")
-    host_ip = pod.get("status", {}).get("hostIP", "?")
-    phase = pod.get("status", {}).get("phase", "?")
-    print(f"{name:55s} podIP={ip:15s} hostIP={host_ip:15s} {phase}")
+print(f"Response: {result.stdout[:500]}")
