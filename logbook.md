@@ -1,4 +1,72 @@
-# 2026-12-10 — 战略定调：重新制定 Phase 0-5 执行计划（含止损条件）
+# 2026-12-11 — Phase 0-3 执行结果：数据并行栈 spec=1/3 全量扫描
+
+## 执行摘要
+
+| Phase | 内容 | 状态 | 结果 |
+|:--|:--|:--:|:--|
+| **1** | 新栈 baseline spec=1 | ✅ | single c=8: 281.8 tok/s; dual c=8: 321.5+338.7; dual c=16: 569.8+592.5 |
+| **0** | 接受率探针 spec=3 | ✅ GO_REDUCED | 2.96 tok/step, 65.3% accept rate → dual spec=3 c=8/16 |
+| **2** | PD spec sweep | ❌ 跳过 | MooncakeTransferEngine AscendStore 在 0.23.0 上不可用 |
+| **3** | dual spec=3 c=8/16 | ✅ | c=8: 258.17 tok/s; c=16: 448.13 tok/s |
+
+## Phase 1 — Baseline (spec=1, data‑parallel connector, 4k1k)
+
+| Config | TTFT p90 | TPOT p90 | Throughput | NPU 0-7 HBM | NPU 8-15 HBM |
+|---|---|---|---|---|---|
+| single c=8 | — | — | **281.8 tok/s** | 60.0 GB | — |
+| dual c=8 (svr A) | 2116ms | 29.83ms | **321.5 tok/s** | 60.0 GB | 55.5 GB |
+| dual c=8 (svr B) | 902ms | 25.44ms | **338.7 tok/s** | — | — |
+| dual c=16 (svr A) | 3231ms | 42.59ms | **569.8 tok/s** | 60.0 GB | 55.5 GB |
+| dual c=16 (svr B) | 1899ms | 33.24ms | **592.5 tok/s** | — | — |
+
+**Aggregated dual c=8**: ~660 tok/s / 16 cards. **Aggregated dual c=16**: ~1162 tok/s / 16 cards.  
+Svr B TTFT/TPOT 显著低于 svr A — svr B 请求先打满后先完成无排队。
+
+## Phase 0 — Accept Probe (spec=3, single TP8, c=4)
+
+```
+P1: 93.75%±3.03%  P2: 81.25%±7.43%  P3: 55.0%±7.38%
+Mean acceptance length: 2.96 tok/step → GO_REDUCED (2.5~3.0)
+```
+
+## Phase 2 — PD spec sweep
+
+❌ MooncakeTransferEngine + AscendStore 不可用 (transfer_engine return -1, ADXL reject). PD 分离在当前数据并行栈上不通。
+
+## Phase 3 — Dual spec=3 (2×TP8 standalone, enforce_eager, 4k1k, svr A only)
+
+| Config | TTFT p90 | TPOT p90 | Throughput | Mean accept | Accept rate |
+|---|---|---|---|---|---|
+| dual c=8 | 2083.62ms | 31.76ms | **258.17 tok/s** | 3.17 | 72.4% |
+| dual c=16 | 3181.23ms | 37.03ms | **448.13 tok/s** | 2.83 | 61.2% |
+
+## spec=1 vs spec=3 对比
+
+| Config | spec=1 Thr. | spec=3 Thr. | Δ |
+|---|---|---|---|
+| dual c=8 (per svr) | 321.5 tok/s | 258.17 tok/s | −19.7% |
+| dual c=16 (per svr) | 569.8 tok/s | 448.13 tok/s | −21.4% |
+
+**spec=3 在 4k1k workload 上吞吐不如 spec=1**：① prompt 占 80% token 流量，spec 仅加速生成；② MTP head overhead 抵消 accepted token 收益；③ NPU 上 TPOT 不降反略涨（29.83→31.76ms, c=8 draft FP 开销）。
+
+## NPU HBM
+
+NPU 0-7 (spec=3): 63.3 GB (99%) / NPU 8-15: 59.7 GB (93%). spec=3 比 spec=1 多 ~3.5 GB/models.
+
+## 结果文件
+
+- Baseline: `perf_opt/results/baseline_new/`
+- Phase 0: `perf_opt/results/accept_probe/`
+- Phase 3: `perf_opt/results/dual_spec3/`
+
+## 已踩坑
+
+1. NPU 显存泄漏: Phase 0 probe 遗留 vLLM 进程占 NPU 0-7 ~55 GB
+2. pkill -f vllm 误杀 bridge → 用 `_kill_vllm.py` 安全清理
+3. health check 只看 API server (200) 不看 engine core
+4. spec=3 engine core 初始化比 spec=1 慢 (server1 ~9min cold cache)
+
+---
 
 ## 一、总判断
 
