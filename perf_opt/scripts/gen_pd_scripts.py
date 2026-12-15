@@ -13,7 +13,7 @@ M = f"{P}/models/DeepSeek-V4-Flash-w8a8-npu16"
 T = "/tmp/pd_tmux"
 
 KE = json.dumps({
-    "mooncake_protocol": "ascend",
+    "mooncake_protocol": "tcp",
     "prefill": {"dp_size": 1, "tp_size": 8},
     "decode":  {"dp_size": 1, "tp_size": 8},
 })
@@ -84,7 +84,7 @@ export HCCL_OP_EXPANSION_MODE=AIV
 export VLLM_ASCEND_ENABLE_FLASHCOMM1=1
 export HCCL_INTRA_ROCE_ENABLE=1
 export ASCEND_BUFFER_POOL=4:8
-export MC_FORCE_TCP=0
+export MC_FORCE_TCP=1
 export MC_HANDSHAKE_PORT=50051
 export MC_LOG_LEVEL=WARNING
 export TASK_QUEUE_ENABLE=1
