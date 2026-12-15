@@ -13,7 +13,7 @@ M = f"{P}/models/DeepSeek-V4-Flash-w8a8-npu16"
 T = "/tmp/pd_tmux"
 
 KE = json.dumps({
-    "mooncake_protocol": "tcp",
+    "mooncake_protocol": "ascend",
     "prefill": {"dp_size": 1, "tp_size": 8},
     "decode":  {"dp_size": 1, "tp_size": 8},
 })
