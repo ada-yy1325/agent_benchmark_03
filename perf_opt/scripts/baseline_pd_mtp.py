@@ -169,7 +169,9 @@ def shutdown():
             pp.kill()
         except Exception:
             pass
-    subprocess.run("pkill -f 'vllm.entrypoints'", shell=True)
+    subprocess.run(
+            f"python3 {PROJECT}/perf_opt/scripts/_kill_vllm.py",
+            shell=True, capture_output=True)
     print("[shutdown] Done", flush=True)
 
 
@@ -191,7 +193,10 @@ if __name__ == "__main__":
     os.makedirs(TMP, exist_ok=True)
     os.makedirs(OUT_DIR, exist_ok=True)
 
-    subprocess.run("pkill -f 'vllm.entrypoints' 2>/dev/null; sleep 3", shell=True)
+    subprocess.run(
+        f"python3 {PROJECT}/perf_opt/scripts/_kill_vllm.py",
+        shell=True, capture_output=True)
+    time.sleep(3)
 
     print(f"\n{'='*60}")
     print(f"PD+MTP spec={spec} Baseline Rescan -- {ts}")

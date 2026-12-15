@@ -89,7 +89,7 @@ down() {
   tmux kill-session -t pd_decode    2>/dev/null || true
   tmux kill-session -t pd_prefill   2>/dev/null || true
   pkill -f start_server_phase5 2>/dev/null || true
-  pkill -f "vllm serve"       2>/dev/null || true
+  python3 $REPO/perf_opt/scripts/_kill_vllm.py 2>/dev/null || true
   # 按端口杀残留
   for p in 8000 8001; do
     ss -tlnp 2>/dev/null | grep ":${p} " | awk '{print $NF}' | cut -d, -f2 | cut -d= -f2 | xargs -r kill 2>/dev/null || true

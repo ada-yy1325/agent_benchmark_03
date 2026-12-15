@@ -129,9 +129,9 @@ def launch_server(spec_N=3):
     print(f"PHASE 0: Launching single TP8+MTP spec={spec_N}", flush=True)
     print(f"{'='*60}", flush=True)
 
-    # Kill any existing
+    # Kill any existing vLLM processes (SAFE: use _kill_vllm.py, NOT pkill -f vllm!)
     _bash("tmux kill-session -t phase0_svc 2>/dev/null", timeout=10)
-    _bash("pkill -f 'vllm serve' 2>/dev/null", timeout=10)
+    _bash(f"python3 {PROJECT}/perf_opt/scripts/_kill_vllm.py", timeout=10)
     _bash("ss -tlnp 2>/dev/null | grep ':8000 ' | awk '{print $NF}' "
           "| cut -d, -f2 | cut -d= -f2 | xargs -r kill 2>/dev/null", timeout=5)
     time.sleep(3)
