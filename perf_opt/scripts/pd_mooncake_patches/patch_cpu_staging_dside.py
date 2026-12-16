@@ -107,7 +107,7 @@ new2 = """        if ok_reqs:
                                         npu_view = npu_tensor.view(torch.uint8)[dst_off:dst_off + copy_len]
                                         cpu_view = cpu_buf[src_off:src_off + copy_len]
                                         npu_view.copy_(cpu_view)
-                            logger.debug(
+                            logger.info(
                                 "PD fix D-side: CPU->NPU copy done for %s n_blks=%d",
                                 req_id, len(blk_set)
                             )
