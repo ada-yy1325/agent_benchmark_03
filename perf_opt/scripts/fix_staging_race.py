@@ -34,10 +34,10 @@ OLD_V1_START = '''import torch
             self._staging_batches.pop(0)
         cpu_src_ptrs = []'''
 
-OLD_ORIG_START = '''        # Mooncake engine TCP transport cannot read NPU memory directly.
+OLD_ORIG_START = '''        # PD fix: copy NPU data to CPU staging before TCP send.
+        # Mooncake engine TCP transport cannot read NPU memory directly.
         import torch
-        staging_refs = []
-        self._staging_refs = staging_refs
+        self._staging_refs = []
         cpu_src_ptrs = []'''
 
 NEW_START_V3 = '''        # PD fix v3: keep ALL staging batches + refresh NPU ptr mapping.
@@ -64,6 +64,12 @@ NEW_FALLBACK = '''            if not copied:
                 staging_refs.append(dummy)
                 cpu_src_ptrs.append(dummy.data_ptr())'''
 
+OLD_APPEND = 'self._staging_refs.append(cpu_buf)'
+NEW_APPEND = 'staging_refs.append(cpu_buf)'
+
+OLD_CLEAR = 'self._staging_refs.clear()'
+NEW_CLEAR = '# staging_refs managed by keep-all batch ring (no explicit clear)'
+
 
 def main():
     with open(CONNECTOR_PATH, 'r') as f:
@@ -89,6 +95,8 @@ def main():
         patched = patched.replace(OLD_ORIG_START, NEW_START_V3)
 
     patched = patched.replace(OLD_FALLBACK, NEW_FALLBACK)
+    patched = patched.replace(OLD_APPEND, NEW_APPEND)
+    patched = patched.replace(OLD_CLEAR, NEW_CLEAR)
 
     with open(CONNECTOR_PATH, 'w') as f:
         f.write(patched)
