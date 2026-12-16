@@ -45,7 +45,7 @@ def kc(role, rank, kv_port):
     })
 
 
-def gen(max_seqs=128, batching=32768, spec=1, eager=True, gpu_util=0.92):
+def gen(max_seqs=128, batching=32768, spec=1, eager=True, gpu_util=0.92, max_model_len=32768):
     """Generate launch scripts with optimized parameters."""
     os.makedirs(T, exist_ok=True)
 
@@ -64,7 +64,7 @@ def gen(max_seqs=128, batching=32768, spec=1, eager=True, gpu_util=0.92):
 
         args = (
             f"{M} --host 0.0.0.0 --port {port} "
-            f"--max-model-len 133120 --max-num-batched-tokens {batching} "
+            f"--max-model-len {max_model_len} --max-num-batched-tokens {batching} "
             f"--served-model-name dsv4 --gpu-memory-utilization {gpu_util} "
             f"--max-num-seqs {max_seqs_val} --tensor-parallel-size {tp} "
             f"--data-parallel-size 1 --data-parallel-address localhost "
@@ -131,6 +131,7 @@ if __name__ == "__main__":
     p.add_argument("--batching", type=int, default=32768, help="max-num-batched-tokens")
     p.add_argument("--spec", type=int, default=1, choices=[1, 2, 3])
     p.add_argument("--gpu-util", type=float, default=0.92)
+    p.add_argument("--max-model-len", type=int, default=32768)
     p.add_argument("--no-eager", action="store_true")
     p.add_argument("--start", action="store_true")
     p.add_argument("--down", action="store_true")
@@ -140,6 +141,6 @@ if __name__ == "__main__":
         down()
     else:
         gen(max_seqs=a.max_seqs, batching=a.batching, spec=a.spec,
-            eager=not a.no_eager, gpu_util=a.gpu_util)
+            eager=not a.no_eager, gpu_util=a.gpu_util, max_model_len=a.max_model_len)
         if a.start:
             start_tmux()
