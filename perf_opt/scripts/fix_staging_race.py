@@ -15,7 +15,7 @@ CONNECTOR_PATH = "/opt/mamba/lib/python3.13/site-packages/vllm/distributed/kv_tr
 # Old send block patterns for upgrade paths
 OLD_V2_START = '''        # PD fix v2: keep ALL staging batches alive to prevent async Mooncake
         # TCP I/O from accessing freed CPU pinned buffers. batch_transfer_sync_write
-        # is NOT truly synchronous -- TCP send continues after the function returns.
+        # is NOT truly synchronous — TCP send continues after the function returns.
         # Memory cost: ~512KB per send per TP worker. Acceptable for benchmarks.
         if not hasattr(self, '_staging_batches'):
             self._staging_batches = []
