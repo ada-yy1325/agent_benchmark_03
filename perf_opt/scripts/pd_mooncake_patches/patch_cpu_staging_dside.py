@@ -71,33 +71,50 @@ old2 = """        if ok_reqs:
 
 new2 = """        if ok_reqs:
             logger.debug("pulling kv_caches for %s finished", ok_reqs)
-            # PD fix D-side CPU staging: copy CPU shadow -> NPU after receive
+            # PD fix D-side CPU staging: copy CPU shadow -> NPU after receive.
+            # local_block_ids is list[list[int]]: outer=groups, inner=block indices
             if getattr(self, '_cpu_shadow_buffers', None):
                 import torch
                 for req_id in ok_reqs:
                     pull_meta = pull_metas[req_id]
-                    block_ids = pull_meta.local_block_ids
-                    if block_ids:
+                    block_id_groups: list[list[int]] = pull_meta.local_block_ids
+                    if block_id_groups:
                         try:
+                            # Flatten: collect all unique block indices
+                            blk_set = set()
+                            for grp in block_id_groups:
+                                for b in grp:
+                                    blk_set.add(int(b))
+                            # Copy each block across all layers
                             for layer_idx, (cpu_buf, npu_tensor) in enumerate(
                                 zip(self._cpu_shadow_buffers, self._registered_tensors)
                             ):
-                                if npu_tensor is None:
+                                if npu_tensor is None or layer_idx >= len(self.block_len_per_layer):
                                     continue
                                 block_len = self.block_len_per_layer[layer_idx]
-                                for blk_id in block_ids:
+                                for blk_id in blk_set:
                                     if blk_id >= npu_tensor.shape[0]:
                                         continue
                                     src_off = blk_id * block_len
                                     dst_off = blk_id * block_len
-                                    copy_len = min(block_len, len(cpu_buf) - src_off, npu_tensor.nbytes - dst_off)
+                                    end = min(
+                                        src_off + block_len,
+                                        cpu_buf.numel(),
+                                        npu_tensor.nbytes,
+                                    )
+                                    copy_len = max(0, end - src_off)
                                     if copy_len > 0:
                                         npu_view = npu_tensor.view(torch.uint8)[dst_off:dst_off + copy_len]
                                         cpu_view = cpu_buf[src_off:src_off + copy_len]
                                         npu_view.copy_(cpu_view)
-                            logger.debug("PD fix D-side: CPU->NPU copy done for %s blks=%s", req_id, block_ids[:5])
+                            logger.debug(
+                                "PD fix D-side: CPU->NPU copy done for %s n_blks=%d",
+                                req_id, len(blk_set)
+                            )
                         except Exception as e:
-                            logger.warning("PD fix D-side: CPU->NPU copy failed for %s: %s", req_id, e)"""
+                            logger.warning(
+                                "PD fix D-side: CPU->NPU copy failed for %s: %s", req_id, e
+                            )"""
 
 assert old2 in src, "Patch D-side: old2 MISSING (ok_reqs)"
 src = src.replace(old2, new2, 1)
