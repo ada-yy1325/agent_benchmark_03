@@ -5,10 +5,11 @@ Usage: python3 perf_opt/scripts/slo_read_results.py
 """
 
 import json, os, sys
+import argparse
 
 RESULTS_ROOT = "pd_deployment/results/slo_scan"
-SLO_TTFT = 5_000
-SLO_TPOT = 30
+SLO_TTFT = 3_000
+SLO_TPOT = 50
 
 
 def load_all():
@@ -100,6 +101,16 @@ def summary_table(results):
 
 
 def main():
+    ap = argparse.ArgumentParser(description="SLO climb results reader")
+    ap.add_argument("--slo-ttft", type=int, default=3000,
+                    help="TTFT p90 threshold in ms (default 3000)")
+    ap.add_argument("--slo-tpot", type=int, default=50,
+                    help="TPOT p90 threshold in ms (default 50)")
+    args = ap.parse_args()
+    global SLO_TTFT, SLO_TPOT
+    SLO_TTFT = args.slo_ttft
+    SLO_TPOT = args.slo_tpot
+
     data = load_all()
     if not data:
         print("No SLO scan results found in", RESULTS_ROOT, flush=True)

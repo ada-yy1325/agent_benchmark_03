@@ -17,17 +17,17 @@ SCENARIOS = {
     "4k512":  {"input_len": 4096,  "output_len": 512},
     "16k512": {"input_len": 16384, "output_len": 512},
 }
-SLO_TTFT_P90 = 5000
-SLO_TPOT_P90 = 30
+SLO_TTFT_P90 = 3000
+SLO_TPOT_P90 = 50
 
 
 def req_count(c):
     return max(16, 2 * c)
 
 
-def check_slo(r):
-    ttft_ok = r["ttft_ms"]["p90"] < SLO_TTFT_P90
-    tpot_ok = r["tpot_ms"]["p90"] < SLO_TPOT_P90
+def check_slo(r, slo_ttft=SLO_TTFT_P90, slo_tpot=SLO_TPOT_P90):
+    ttft_ok = r["ttft_ms"]["p90"] < slo_ttft
+    tpot_ok = r["tpot_ms"]["p90"] < slo_tpot
     return {"ttft": ttft_ok, "tpot": tpot_ok, "pass": ttft_ok and tpot_ok}
 
 
@@ -54,7 +54,10 @@ def run_bench(case_id, base_url, il, ol, c, out_json, npu_csv):
         return None, wall
 
 
-def run_sweep(base_url, scenario, concurrencies, config_label="opt", out_dir=None):
+def run_sweep(base_url, scenario, concurrencies, config_label="opt", out_dir=None,
+               slo_ttft=None, slo_tpot=None):
+    if slo_ttft is None: slo_ttft = SLO_TTFT_P90
+    if slo_tpot is None: slo_tpot = SLO_TPOT_P90
     if out_dir is None:
         out_dir = os.path.join(RESULTS_DIR, config_label, scenario)
     os.makedirs(out_dir, exist_ok=True)
@@ -62,7 +65,7 @@ def run_sweep(base_url, scenario, concurrencies, config_label="opt", out_dir=Non
     il, ol = sc["input_len"], sc["output_len"]
     print(f"\n{'='*60}")
     print(f"  SWEEP: {config_label} / {scenario} (IL={il} OL={ol})")
-    print(f"  SLO: TTFT p90 < {SLO_TTFT_P90}ms, TPOT p90 < {SLO_TPOT_P90}ms")
+    print(f"  SLO: TTFT p90 < {slo_ttft}ms, TPOT p90 < {slo_tpot}ms")
     print(f"  C: {concurrencies}")
     print(f"{'='*60}")
     results = []
@@ -85,7 +88,7 @@ def run_sweep(base_url, scenario, concurrencies, config_label="opt", out_dir=Non
                     break
                 continue
         con_fail = 0
-        slo = check_slo(result)
+        slo = check_slo(result, slo_ttft, slo_tpot)
         tp = result["output_tokens_per_s"]
         ttft_p90 = result["ttft_ms"]["p90"]
         tpot_p90 = result["tpot_ms"]["p90"]
@@ -104,10 +107,10 @@ def run_sweep(base_url, scenario, concurrencies, config_label="opt", out_dir=Non
         if slo["pass"]:
             best_slo_c = c
             best_goodput = max(best_goodput, tp)
-        if ttft_p90 > SLO_TTFT_P90 * 3:
+        if ttft_p90 > slo_ttft * 3:
             break
     summary = {"config": config_label, "scenario": scenario,
-        "slo_ttft_p90": SLO_TTFT_P90, "slo_tpot_p90": SLO_TPOT_P90,
+        "slo_ttft_p90": slo_ttft, "slo_tpot_p90": slo_tpot,
         "best_c": best_slo_c, "best_goodput": best_goodput,
         "results": results, "ts": datetime.now().isoformat()}
     with open(os.path.join(out_dir, "_summary.json"), "w") as f:
@@ -124,11 +127,16 @@ def main():
     ap.add_argument("--config-label", default="opt")
     ap.add_argument("--all", action="store_true")
     ap.add_argument("--quick", action="store_true")
+    ap.add_argument("--slo-ttft", type=int, default=SLO_TTFT_P90,
+                    help=f"TTFT p90 threshold in ms (default {SLO_TTFT_P90})")
+    ap.add_argument("--slo-tpot", type=int, default=SLO_TPOT_P90,
+                    help=f"TPOT p90 threshold in ms (default {SLO_TPOT_P90})")
     args = ap.parse_args()
     scenarios = list(SCENARIOS.keys()) if args.all else [args.scenario]
     concurrencies = [int(x) for x in args.concurrencies.split(",")]
     for sc in scenarios:
-        run_sweep(args.proxy, sc, concurrencies, args.config_label)
+        run_sweep(args.proxy, sc, concurrencies, args.config_label,
+                  slo_ttft=args.slo_ttft, slo_tpot=args.slo_tpot)
 
 
 if __name__ == "__main__":

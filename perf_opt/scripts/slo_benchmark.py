@@ -36,8 +36,8 @@ SCENARIOS = {
     "4k1k":  {"input_len": 4096,  "output_len": 1024, "label": "4K→1K"},
 }
 CONCURRENCIES = [8, 16, 32, 48, 64, 96, 128]
-SLO_TTFT_P90 = 5_000   # ms
-SLO_TPOT_P90 = 30      # ms
+SLO_TTFT_P90 = 3_000   # ms
+SLO_TPOT_P90 = 50      # ms
 
 
 def req_count(c: int) -> int:
@@ -144,7 +144,16 @@ def main():
                     help="Second server for dual TP8")
     ap.add_argument("--model-dir", required=True)
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--slo-ttft", type=int, default=3000,
+                    help="TTFT p90 threshold in ms (default 3000)")
+    ap.add_argument("--slo-tpot", type=int, default=50,
+                    help="TPOT p90 threshold in ms (default 50)")
     args = ap.parse_args()
+
+    # Override globals with CLI args
+    global SLO_TTFT_P90, SLO_TPOT_P90
+    SLO_TTFT_P90 = args.slo_ttft
+    SLO_TPOT_P90 = args.slo_tpot
 
     scenario = SCENARIOS[args.scenario]
     out_dir = os.path.join(RESULTS_ROOT, args.deployment, args.scenario)
