@@ -1,20 +1,25 @@
 #!/usr/bin/env python3
 """
-PD Proxy for vLLM-Ascend Mooncake PD disaggregation (1P1D).
-Fixed architecture:
-  Client → Proxy(:8002)
-    Stage 1: → P(:8000) prefill (do_remote_decode, max_tokens=1)
-    Stage 2: → P(:8998)/query → get remote_engine_id
-    Stage 3: → D(:8001) decode (do_remote_prefill, same transfer_id,
-               remote_engine_id from 8998, remote_bootstrap_addr)
+PD Proxy for vLLM-Ascend Mooncake PD disaggregation (multi-P multi-D).
 
-Official vLLM behavior: P ALWAYS returns kv_transfer_params=null in HTTP response.
-The engine_id comes from the Mooncake bootstrap server (:8998/query), not from P's response.
-The connector pushes KV internally — the proxy's job is to get engine_id from bootstrap
-and construct the correct D-side payload.
+Supports 1P+1D, 2P+2D, 2P+1D etc.
 
 Usage:
+  # Legacy 1P+1D
   python3 pd_proxy.py --prefill-url http://127.0.0.1:8000 --decode-url http://127.0.0.1:8001 --port 8002
+
+  # Multi-P multi-D
+  python3 pd_proxy.py \\
+    --prefill-urls http://127.0.0.1:8000,http://127.0.0.1:8001 \\
+    --decode-urls http://127.0.0.1:8100,http://127.0.0.1:8101 \\
+    --port 8002
+
+Routing (per request):
+  1. Pick P node via round-robin
+  2. P prefill (do_remote_decode, max_tokens=1)
+  3. Query P's bootstrap :8998 for engine_id
+  4. Pick D node via round-robin (independent from P pick)
+  5. D decode with kv_transfer_params
 """
 
 import argparse
@@ -23,7 +28,7 @@ import json
 import logging
 import time
 import uuid
-from typing import Optional
+from typing import List, Optional
 
 import httpx
 import uvicorn
@@ -33,13 +38,34 @@ from fastapi.responses import StreamingResponse
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
-parser = argparse.ArgumentParser(description="PD proxy (1P1D)")
-parser.add_argument("--prefill-url", default="http://127.0.0.1:8000")
-parser.add_argument("--decode-url", default="http://127.0.0.1:8001")
+parser = argparse.ArgumentParser(description="PD proxy (multi-P multi-D)")
+parser.add_argument("--prefill-url", default=None,
+                    help="Single P URL (legacy 1P mode)")
+parser.add_argument("--decode-url", default=None,
+                    help="Single D URL (legacy 1D mode)")
+parser.add_argument("--prefill-urls", default=None,
+                    help="Comma-separated P URLs, e.g. http://127.0.0.1:8000,http://127.0.0.1:8001")
+parser.add_argument("--decode-urls", default=None,
+                    help="Comma-separated D URLs")
 parser.add_argument("--port", type=int, default=8002)
 parser.add_argument("--host", default="0.0.0.0")
 parser.add_argument("--timeout", type=float, default=600)
-args = parser.parse_args()
+args_parsed = parser.parse_args()
+
+# Build URL lists (support both legacy single-URL and new multi-URL)
+if args_parsed.prefill_urls:
+    P_URLS = [u.strip() for u in args_parsed.prefill_urls.split(",")]
+elif args_parsed.prefill_url:
+    P_URLS = [args_parsed.prefill_url]
+else:
+    P_URLS = ["http://127.0.0.1:8000"]
+
+if args_parsed.decode_urls:
+    D_URLS = [u.strip() for u in args_parsed.decode_urls.split(",")]
+elif args_parsed.decode_url:
+    D_URLS = [args_parsed.decode_url]
+else:
+    D_URLS = ["http://127.0.0.1:8001"]
 
 # ---------------------------------------------------------------------------
 # logging
@@ -54,17 +80,42 @@ logger = logging.getLogger("pd_proxy")
 # ---------------------------------------------------------------------------
 # FastAPI app
 # ---------------------------------------------------------------------------
-app = FastAPI(title="PD-Proxy-1P1D")
+app = FastAPI(title=f"PD-Proxy-{len(P_URLS)}P{len(D_URLS)}D")
 
 # Shared httpx client (connection pooling)
 client: Optional[httpx.AsyncClient] = None
+
+# Round-robin counters
+_p_idx = 0
+_d_idx = 0
+_lock = asyncio.Lock()
+
+
+async def _next_p() -> str:
+    global _p_idx
+    async with _lock:
+        url = P_URLS[_p_idx % len(P_URLS)]
+        _p_idx += 1
+        return url
+
+
+async def _next_d() -> str:
+    global _d_idx
+    async with _lock:
+        url = D_URLS[_d_idx % len(D_URLS)]
+        _d_idx += 1
+        return url
 
 
 @app.on_event("startup")
 async def startup():
     global client
-    client = httpx.AsyncClient(timeout=httpx.Timeout(args.timeout))
-    logger.info(f"Proxy started: P={args.prefill_url}  D={args.decode_url}")
+    client = httpx.AsyncClient(timeout=httpx.Timeout(args_parsed.timeout))
+    logger.info(f"Proxy started: {len(P_URLS)}P x {len(D_URLS)}D")
+    for u in P_URLS:
+        logger.info(f"  P: {u}")
+    for u in D_URLS:
+        logger.info(f"  D: {u}")
 
 
 @app.on_event("shutdown")
@@ -132,36 +183,36 @@ def _build_prefill_payload(original: dict, transfer_id: str) -> dict:
 
 
 async def pd_route(api_path: str, req_data: dict, request: Request) -> StreamingResponse:
-    """Three-stage PD routing: prefill P → get engine_id → decode D."""
+    """Multi-P multi-D routing: pick P → prefill → get engine_id → pick D → decode."""
     transfer_id = f"pd-{uuid.uuid4().hex[:12]}"
     t0 = time.perf_counter()
     stream_flag = bool(req_data.get("stream", False))
-    prefill_host = _extract_host(args.prefill_url)
     prompt_len = len(req_data.get("prompt", ""))
 
-    # ── Stage 1: Prefill on P ──
-    prefill_url = f"{args.prefill_url}{api_path}"
+    # ── Stage 1: Pick P & prefill ──
+    prefill_url = await _next_p()
+    prefill_host = _extract_host(prefill_url)
     prefill_payload = _build_prefill_payload(req_data, transfer_id)
-    logger.info(f"[{transfer_id}] Stage1 → P prefill ({prompt_len} chars, max_tokens=1, do_remote_decode=True)")
+    logger.info(f"[{transfer_id}] Stage1 → P={prefill_url} ({prompt_len} chars)")
 
     try:
         prefill_resp = await client.post(
-            prefill_url, json=prefill_payload,
-            timeout=httpx.Timeout(args.timeout),
+            f"{prefill_url}{api_path}", json=prefill_payload,
+            timeout=httpx.Timeout(args_parsed.timeout),
         )
         prefill_resp.raise_for_status()
     except Exception as e:
-        logger.error(f"[{transfer_id}] Stage1 P prefill failed: {e}")
+        logger.error(f"[{transfer_id}] Stage1 P={prefill_url} failed: {e}")
         raise
 
-    # ── Stage 2: Get engine_id from bootstrap ──
-    await asyncio.sleep(0.1)  # Brief delay for P to register
+    # ── Stage 2: Get engine_id from P's bootstrap ──
+    await asyncio.sleep(0.1)
     engine_id = await _get_engine_id(prefill_host, transfer_id)
     if not engine_id:
-        logger.error(f"[{transfer_id}] Cannot get engine_id — aborting KV transfer, falling back to direct D")
+        logger.warning(f"[{transfer_id}] engine_id MISSING from {prefill_host}")
 
-    # ── Stage 3: Decode on D with kv_transfer_params ──
-    decode_url = f"{args.decode_url}{api_path}"
+    # ── Stage 3: Pick D & decode ──
+    decode_url = await _next_d()
     req_data["kv_transfer_params"] = {
         "do_remote_prefill": True,
         "do_remote_decode": False,
@@ -169,11 +220,11 @@ async def pd_route(api_path: str, req_data: dict, request: Request) -> Streaming
         "remote_engine_id": engine_id,
         "remote_bootstrap_addr": f"http://{prefill_host}:8998",
     }
-    logger.info(f"[{transfer_id}] Stage3 → D decode (kv={'yes' if engine_id else 'no'}, engine_id={'set' if engine_id else 'MISSING'})")
+    logger.info(f"[{transfer_id}] Stage3 → D={decode_url} (kv={'yes' if engine_id else 'no'})")
 
     decode_req = client.build_request(
-        "POST", decode_url, json=req_data,
-        timeout=httpx.Timeout(args.timeout),
+        "POST", f"{decode_url}{api_path}", json=req_data,
+        timeout=httpx.Timeout(args_parsed.timeout),
     )
     decode_resp = await client.send(decode_req, stream=True)
     decode_resp.raise_for_status()
@@ -213,11 +264,11 @@ async def chat_completions(request: Request):
 
 @app.get("/health")
 async def health():
-    return {"status": "ok", "prefill": args.prefill_url, "decode": args.decode_url}
+    return {"status": "ok", "prefill": P_URLS, "decode": D_URLS}
 
 
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 if __name__ == "__main__":
-    uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
+    uvicorn.run(app, host=args_parsed.host, port=args_parsed.port, log_level="warning")

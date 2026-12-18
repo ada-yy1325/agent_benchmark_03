@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
-"""Optimized PD script generator with parameter sweep support.
+"""Optimized PD script generator with multi-node support.
 
 Usage (on remote):
-    python3 perf_opt/scripts/gen_pd_opt.py                        # default optimized config
-    python3 perf_opt/scripts/gen_pd_opt.py --max-seqs 128 --batching 32768 --spec 2
-    python3 perf_opt/scripts/gen_pd_opt.py --start                # generate + start
-    python3 perf_opt/scripts/gen_pd_opt.py --down                 # kill all
+    # 1P+1D (16 cards, TP=8 each)
+    python3 perf_opt/scripts/gen_pd_opt.py --num-p 1 --num-d 1 --start
+
+    # 2P+2D (32 cards, TP=8 each)
+    python3 perf_opt/scripts/gen_pd_opt.py --num-p 2 --num-d 2 --total-cards 32 --start
+
+    # 2P+1D (24 cards, TP=8 each)
+    python3 perf_opt/scripts/gen_pd_opt.py --num-p 2 --num-d 1 --total-cards 24 --start
 """
 
 import os, sys, json, subprocess, argparse as ap
@@ -45,15 +49,43 @@ def kc(role, rank, kv_port):
     })
 
 
-def gen(max_seqs=128, batching=32768, spec=1, eager=True, gpu_util=0.92, max_model_len=32768):
-    """Generate launch scripts with optimized parameters."""
+def _cards_for_node(node_idx, tp_size=8):
+    """Return device string for a given node index, e.g. '0,1,2,3,4,5,6,7'."""
+    start = node_idx * tp_size
+    end = start + tp_size
+    return ",".join(str(i) for i in range(start, end))
+
+
+def gen(max_seqs=128, batching=32768, spec=1, eager=True, gpu_util=0.92,
+        max_model_len=32768, num_prefill=1, num_decode=1, tp_size=8):
+    """Generate launch scripts for N prefill + M decode nodes."""
     os.makedirs(T, exist_ok=True)
 
-    configs = [
-        # (name, role, port, devices, tp, dlp_port, kv_rank, kv_port, extra_seqs)
-        ("prefill", "kv_producer", 8000, "0,1,2,3,4,5,6,7", 8, 9100, 0, 20001, max_seqs),
-        ("decode",  "kv_consumer", 8001, "8,9,10,11,12,13,14,15", 8, 9200, 1, 20003, max_seqs),
-    ]
+    configs = []
+    kv_rank = 0
+
+    # Prefill nodes (kv_producer)
+    base_port = 8000
+    base_kv_port = 20001
+    for i in range(num_prefill):
+        devices = _cards_for_node(i, tp_size)
+        configs.append((
+            f"prefill_{i}", "kv_producer", base_port + i, devices,
+            tp_size, 9100 + i * 10, kv_rank, base_kv_port + i * 10, max_seqs
+        ))
+        kv_rank += 1
+
+    # Decode nodes (kv_consumer)
+    base_port = 8100
+    base_kv_port = 21001
+    for i in range(num_decode):
+        node_idx = num_prefill + i
+        devices = _cards_for_node(node_idx, tp_size)
+        configs.append((
+            f"decode_{i}", "kv_consumer", base_port + i, devices,
+            tp_size, 9200 + i * 10, kv_rank, base_kv_port + i * 10, max_seqs
+        ))
+        kv_rank += 1
 
     for name, role, port, devices, tp, dlp, kr, kvp, max_seqs_val in configs:
         sc = {"method": "mtp", "num_speculative_tokens": spec}
@@ -103,9 +135,30 @@ exec vllm serve {args}
         os.chmod(sp, 0o755)
         print(f"[gen] {sp} ({len(script)} bytes)  max_seqs={max_seqs_val} batch={batching} spec={spec}")
 
+    # Generate proxy config
+    prefill_urls = [f"http://127.0.0.1:{8000 + i}" for i in range(num_prefill)]
+    decode_urls  = [f"http://127.0.0.1:{8100 + i}" for i in range(num_decode)]
+    proxy_config = {
+        "prefill_urls": prefill_urls,
+        "decode_urls":  decode_urls,
+        "num_prefill": num_prefill,
+        "num_decode":  num_decode,
+        "tp_size": tp_size,
+    }
+    cp = f"{T}/proxy_config.json"
+    with open(cp, "w") as f:
+        json.dump(proxy_config, f, indent=2)
+    print(f"[gen] {cp} -> P={prefill_urls} D={decode_urls}")
 
-def start_tmux():
-    for name in ["prefill", "decode"]:
+
+def start_tmux(num_prefill=1, num_decode=1):
+    names = []
+    for i in range(num_prefill):
+        names.append(f"prefill_{i}")
+    for i in range(num_decode):
+        names.append(f"decode_{i}")
+
+    for name in names:
         sp = f"{T}/launch_{name}.sh"
         sn = f"pd_{name}"
         subprocess.run(f"tmux kill-session -t {sn} 2>/dev/null", shell=True)
@@ -118,29 +171,47 @@ def start_tmux():
             print(f"[tmux] {sn} FAILED: {r.stderr}")
 
 
-def down():
-    for name in ["prefill", "decode"]:
+def down(num_prefill=1, num_decode=1):
+    names = []
+    for i in range(num_prefill):
+        names.append(f"prefill_{i}")
+    for i in range(num_decode):
+        names.append(f"decode_{i}")
+    for name in names:
         subprocess.run(f"tmux kill-session -t pd_{name} 2>/dev/null", shell=True)
     subprocess.run(f"python3 {P}/perf_opt/scripts/_kill_vllm.py", shell=True)
     print("[down] PD sessions killed")
 
 
 if __name__ == "__main__":
-    p = ap.ArgumentParser(description="Optimized PD generator")
+    p = ap.ArgumentParser(description="Multi-node PD generator")
     p.add_argument("--max-seqs", type=int, default=128)
-    p.add_argument("--batching", type=int, default=32768, help="max-num-batched-tokens")
+    p.add_argument("--batching", type=int, default=32768)
     p.add_argument("--spec", type=int, default=1, choices=[1, 2, 3])
     p.add_argument("--gpu-util", type=float, default=0.92)
     p.add_argument("--max-model-len", type=int, default=32768)
+    p.add_argument("--tp-size", type=int, default=8)
+    p.add_argument("--num-p", "--num-prefill", type=int, default=1, dest="num_prefill")
+    p.add_argument("--num-d", "--num-decode", type=int, default=1, dest="num_decode")
+    p.add_argument("--total-cards", type=int, default=None)
     p.add_argument("--no-eager", action="store_true")
     p.add_argument("--start", action="store_true")
     p.add_argument("--down", action="store_true")
     a = p.parse_args()
 
+    tp = a.tp_size
+    total_needed = (a.num_prefill + a.num_decode) * tp
+    if a.total_cards:
+        if total_needed > a.total_cards:
+            print(f"[ERROR] Need {total_needed} cards but {a.total_cards} available")
+            sys.exit(1)
+    print(f"[info] {a.num_prefill}P + {a.num_decode}D (TP{tp}) = {total_needed} cards")
+
     if a.down:
-        down()
+        down(num_prefill=a.num_prefill, num_decode=a.num_decode)
     else:
         gen(max_seqs=a.max_seqs, batching=a.batching, spec=a.spec,
-            eager=not a.no_eager, gpu_util=a.gpu_util, max_model_len=a.max_model_len)
+            eager=not a.no_eager, gpu_util=a.gpu_util, max_model_len=a.max_model_len,
+            num_prefill=a.num_prefill, num_decode=a.num_decode, tp_size=tp)
         if a.start:
-            start_tmux()
+            start_tmux(num_prefill=a.num_prefill, num_decode=a.num_decode)
