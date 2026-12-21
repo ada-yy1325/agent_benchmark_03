@@ -56,8 +56,8 @@ def _cards_for_node(node_idx, tp_size=8):
     return ",".join(str(i) for i in range(start, end))
 
 
-def gen(max_seqs=128, batching=32768, spec=1, eager=True, gpu_util=0.92,
-        max_model_len=32768, num_prefill=1, num_decode=1, tp_size=8):
+def gen(max_seqs=96, batching=24576, spec=1, eager=True, gpu_util=0.9,
+        max_model_len=16384, num_prefill=1, num_decode=1, tp_size=8):
     """Generate launch scripts for N prefill + M decode nodes."""
     os.makedirs(T, exist_ok=True)
 
