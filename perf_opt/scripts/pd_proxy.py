@@ -90,6 +90,9 @@ _p_idx = 0
 _d_idx = 0
 _lock = asyncio.Lock()
 
+# Cached engine_id per P host (fetched once at startup or first use)
+_engine_id_cache: dict[str, str] = {}
+
 
 async def _next_p() -> str:
     global _p_idx
@@ -105,6 +108,27 @@ async def _next_d() -> str:
         url = D_URLS[_d_idx % len(D_URLS)]
         _d_idx += 1
         return url
+
+
+async def _ensure_engine_id(prefill_host: str) -> Optional[str]:
+    """Get cached engine_id or query bootstrap once."""
+    if prefill_host in _engine_id_cache:
+        return _engine_id_cache[prefill_host]
+    try:
+        resp = await client.get(
+            f"http://{prefill_host}:8998/query",
+            timeout=httpx.Timeout(5.0),
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        if "0" in data and "engine_id" in data["0"]:
+            engine_id = data["0"]["engine_id"]
+            _engine_id_cache[prefill_host] = engine_id
+            logger.info(f"cached engine_id for {prefill_host}={engine_id[:40]}...")
+            return engine_id
+    except Exception as e:
+        logger.warning(f"Failed to cache engine_id for {prefill_host}: {e}")
+    return None
 
 
 @app.on_event("startup")
@@ -130,35 +154,9 @@ async def shutdown():
 # Two-stage routing
 # ---------------------------------------------------------------------------
 
-# P bootstrap address (derived from prefill-url)
-# vLLM Mooncake bootstrap listens on port 8998 on the P host
-BOOTSTRAP_URL = "http://127.0.0.1:8998"
-
-
 def _extract_host(url: str) -> str:
     """Extract host from http://host:port."""
     return url.split("://")[1].split(":")[0]
-
-
-async def _get_engine_id(prefill_host: str, request_id: str) -> Optional[str]:
-    """Query Mooncake bootstrap server to get P's engine_id."""
-    try:
-        resp = await client.get(
-            f"http://{prefill_host}:8998/query",
-            timeout=httpx.Timeout(5.0),
-        )
-        resp.raise_for_status()
-        data = resp.json()
-        # Response: {"0": {"engine_id": "...", "worker_addr": {...}}}
-        if "0" in data and "engine_id" in data["0"]:
-            engine_id = data["0"]["engine_id"]
-            logger.info(f"[{request_id}] Got engine_id from bootstrap: {engine_id[:40]}...")
-            return engine_id
-        logger.warning(f"[{request_id}] Bootstrap response unexpected: {json.dumps(data)[:200]}")
-        return None
-    except Exception as e:
-        logger.error(f"[{request_id}] Failed to query bootstrap: {e}")
-        return None
 
 
 def _build_prefill_payload(original: dict, transfer_id: str) -> dict:
@@ -183,38 +181,28 @@ def _build_prefill_payload(original: dict, transfer_id: str) -> dict:
 
 
 async def pd_route(api_path: str, req_data: dict, request: Request) -> StreamingResponse:
-    """Multi-P multi-D routing: pick P → prefill → get engine_id → pick D → decode."""
+    """Multi-P multi-D routing: P prefill and D decode in parallel.
+    
+    V3: P and D requests are sent concurrently. D defers until
+    Mooncake KV is ready (pushed by P asynchronously).
+    This overlaps P's prefill time with D's KV fetch + setup."""
     transfer_id = f"pd-{uuid.uuid4().hex[:12]}"
     stream_flag = bool(req_data.get("stream", False))
     prompt_len = len(req_data.get("prompt", ""))
     output_len = req_data.get("max_tokens", req_data.get("max_completion_tokens", 0))
 
-    # ── Stage 1: Pick P & prefill ──
+    # ── Pick P & D nodes ──
     prefill_url = await _next_p()
     prefill_host = _extract_host(prefill_url)
+    decode_url = await _next_d()
+
+    # ── Get engine_id (cached after first use) ──
+    engine_id = await _ensure_engine_id(prefill_host)
+
+    # ── Build P payload ──
     prefill_payload = _build_prefill_payload(req_data, transfer_id)
 
-    t_prefill_start = time.perf_counter()
-    try:
-        prefill_resp = await client.post(
-            f"{prefill_url}{api_path}", json=prefill_payload,
-            timeout=httpx.Timeout(args_parsed.timeout),
-        )
-        prefill_resp.raise_for_status()
-    except Exception as e:
-        logger.error(f"[{transfer_id}] Stage1 P={prefill_url} failed: {e}")
-        raise
-    t_prefill_done = time.perf_counter()
-
-    # ── Stage 2: Get engine_id from P's bootstrap ──
-    t_eng_start = time.perf_counter()
-    engine_id = await _get_engine_id(prefill_host, transfer_id)
-    t_eng_done = time.perf_counter()
-    if not engine_id:
-        logger.warning(f"[{transfer_id}] engine_id MISSING from {prefill_host}")
-
-    # ── Stage 3: Pick D & decode ──
-    decode_url = await _next_d()
+    # ── Build D payload ──
     req_data["kv_transfer_params"] = {
         "do_remote_prefill": True,
         "do_remote_decode": False,
@@ -223,14 +211,35 @@ async def pd_route(api_path: str, req_data: dict, request: Request) -> Streaming
         "remote_bootstrap_addr": f"http://{prefill_host}:8998",
     }
 
+    t0 = time.perf_counter()
+
+    # ── Send P and D concurrently ──
+    # P: prefill + KV send (fire-and-forget, but we keep a task for error checking)
+    p_task = asyncio.create_task(
+        client.post(f"{prefill_url}{api_path}", json=prefill_payload,
+                    timeout=httpx.Timeout(args_parsed.timeout)),
+    )
+
+    # D: decode (streaming), starts immediately, defers until KV ready
     decode_req = client.build_request(
         "POST", f"{decode_url}{api_path}", json=req_data,
         timeout=httpx.Timeout(args_parsed.timeout),
     )
     t_decode_send = time.perf_counter()
     decode_resp = await client.send(decode_req, stream=True)
-    decode_resp.raise_for_status()
 
+    # Check P task for errors (non-blocking, but will raise if P failed)
+    async def _check_p():
+        try:
+            p_resp = await p_task
+            p_resp.raise_for_status()
+        except Exception as e:
+            logger.error(f"[{transfer_id}] P={prefill_url} failed: {e}")
+
+    asyncio.create_task(_check_p())
+
+    # ── Stream from D ──
+    decode_resp.raise_for_status()
     t_first_token = time.perf_counter()
     ct = decode_resp.headers.get("content-type",
         "text/event-stream" if stream_flag else "application/json")
@@ -248,20 +257,17 @@ async def pd_route(api_path: str, req_data: dict, request: Request) -> Streaming
                 yield chunk
         finally:
             await decode_resp.aclose()
-            t_total = time.perf_counter() - t_prefill_start
-            t_s1 = t_prefill_done - t_prefill_start
-            t_s2 = t_eng_done - t_eng_start
-            t_s3_setup = t_first - t_decode_send
+            t_total = time.perf_counter() - t0
+            t_s3 = t_first - t_decode_send
             logger.info(
-                f"[PERF {transfer_id[:8]}] prompt={prompt_len} out={output_len} "
-                f"S1_prefill={t_s1:.3f}s S2_engine={t_s2:.3f}s "
-                f"S3_Dsetup_first={t_s3_setup:.3f}s total={t_total:.3f}s"
+                f"[PERF_V3 {transfer_id[:8]}] prompt={prompt_len} out={output_len} "
+                f"D_first_token={t_s3:.3f}s total={t_total:.3f}s"
             )
 
     return StreamingResponse(
         stream_response(),
         media_type=ct,
-        headers={"X-Request-ID": transfer_id, "X-PD-Proxy": "v2"},
+        headers={"X-Request-ID": transfer_id, "X-PD-Proxy": "v3-parallel"},
     )
 
 
