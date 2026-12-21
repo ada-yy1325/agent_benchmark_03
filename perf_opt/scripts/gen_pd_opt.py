@@ -12,7 +12,7 @@ Usage (on remote):
     python3 perf_opt/scripts/gen_pd_opt.py --num-p 2 --num-d 1 --total-cards 24 --start
 """
 
-import os, sys, json, subprocess, argparse as ap
+import os, sys, json, subprocess, time, argparse as ap
 
 P = "/inspire/sj-ssd3/project/project-public/s26068/agent_benchmark_test"
 M = f"{P}/models/DeepSeek-V4-Flash-w8a8-npu16"
@@ -151,24 +151,44 @@ exec vllm serve {args}
     print(f"[gen] {cp} -> P={prefill_urls} D={decode_urls}")
 
 
-def start_tmux(num_prefill=1, num_decode=1):
+def start_tmux(num_prefill=1, num_decode=1, stagger=False):
     names = []
     for i in range(num_prefill):
-        names.append(f"prefill_{i}")
+        names.append(("prefill", i))
     for i in range(num_decode):
-        names.append(f"decode_{i}")
+        names.append(("decode", i))
 
-    for name in names:
-        sp = f"{T}/launch_{name}.sh"
-        sn = f"pd_{name}"
+    for role, idx in names:
+        sp = f"{T}/launch_{role}_{idx}.sh"
+        sn = f"pd_{role}_{idx}"
         subprocess.run(f"tmux kill-session -t {sn} 2>/dev/null", shell=True)
         r = subprocess.run(
-            f"tmux new-session -d -s {sn} 'bash {sp} 2>&1 | tee {T}/{name}.log'",
+            f"tmux new-session -d -s {sn} 'bash {sp} 2>&1 | tee {T}/{role}_{idx}.log'",
             shell=True, capture_output=True, text=True)
         if r.returncode == 0:
             print(f"[tmux] {sn} started")
         else:
             print(f"[tmux] {sn} FAILED: {r.stderr}")
+
+        # If staggering, wait for this instance to be fully ready before
+        # starting the next one (avoid disk I/O contention during weight loading)
+        if stagger and role == "prefill":
+            log_path = f"{T}/{role}_{idx}.log"
+            print(f"[stagger] waiting for {sn} to finish loading weights...")
+            waited = 0
+            while waited < 3600:  # 1 hour timeout
+                try:
+                    with open(log_path) as f:
+                        content = f.read()
+                    if "startup complete" in content or "Application startup complete" in content:
+                        print(f"[stagger] {sn} ready after {waited}s")
+                        break
+                except FileNotFoundError:
+                    pass
+                time.sleep(5)
+                waited += 5
+            else:
+                print(f"[stagger] WARNING: {sn} not ready after 1h, proceeding anyway")
 
 
 def down(num_prefill=1, num_decode=1):
@@ -196,6 +216,7 @@ if __name__ == "__main__":
     p.add_argument("--total-cards", type=int, default=None)
     p.add_argument("--no-eager", action="store_true")
     p.add_argument("--start", action="store_true")
+    p.add_argument("--stagger", action="store_true", help="Start prefill first, wait for it to load, then start decode")
     p.add_argument("--down", action="store_true")
     a = p.parse_args()
 
@@ -214,4 +235,4 @@ if __name__ == "__main__":
             eager=not a.no_eager, gpu_util=a.gpu_util, max_model_len=a.max_model_len,
             num_prefill=a.num_prefill, num_decode=a.num_decode, tp_size=tp)
         if a.start:
-            start_tmux(num_prefill=a.num_prefill, num_decode=a.num_decode)
+            start_tmux(num_prefill=a.num_prefill, num_decode=a.num_decode, stagger=a.stagger)
