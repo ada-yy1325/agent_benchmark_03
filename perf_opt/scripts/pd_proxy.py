@@ -50,6 +50,8 @@ parser.add_argument("--decode-urls", default=None,
 parser.add_argument("--port", type=int, default=8002)
 parser.add_argument("--host", default="0.0.0.0")
 parser.add_argument("--timeout", type=float, default=600)
+parser.add_argument("--serial", action="store_true",
+                    help="Use V2 serial mode (P first, then D) instead of parallel V3")
 args_parsed = parser.parse_args()
 
 # Build URL lists (support both legacy single-URL and new multi-URL)
@@ -89,6 +91,9 @@ client: Optional[httpx.AsyncClient] = None
 _p_idx = 0
 _d_idx = 0
 _lock = asyncio.Lock()
+
+# Mode
+serial_mode: bool = args_parsed.serial
 
 # Cached engine_id per P host (fetched once at startup or first use)
 _engine_id_cache: dict[str, str] = {}
@@ -185,7 +190,11 @@ async def pd_route(api_path: str, req_data: dict, request: Request) -> Streaming
     
     V3: P and D requests are sent concurrently. D defers until
     Mooncake KV is ready (pushed by P asynchronously).
-    This overlaps P's prefill time with D's KV fetch + setup."""
+    This overlaps P's prefill time with D's KV fetch + setup.
+    
+    V2 serial mode (--serial): sends P first, waits for completion,
+    then sends D. This avoids D-side defer/scheduler overhead
+    because KV is already available when D receives the request."""
     transfer_id = f"pd-{uuid.uuid4().hex[:12]}"
     stream_flag = bool(req_data.get("stream", False))
     prompt_len = len(req_data.get("prompt", ""))
@@ -196,8 +205,74 @@ async def pd_route(api_path: str, req_data: dict, request: Request) -> Streaming
     prefill_host = _extract_host(prefill_url)
     decode_url = await _next_d()
 
-    # ── Get engine_id (cached after first use) ──
-    engine_id = await _ensure_engine_id(prefill_host)
+    t0 = time.perf_counter()
+
+    if serial_mode:
+        # ── V2 serial mode: P first, then D ──
+        prefill_payload = _build_prefill_payload(req_data, transfer_id)
+        t_s1_start = time.perf_counter()
+        try:
+            p_resp = await client.post(
+                f"{prefill_url}{api_path}", json=prefill_payload,
+                timeout=httpx.Timeout(args_parsed.timeout),
+            )
+            p_resp.raise_for_status()
+        except Exception as e:
+            logger.error(f"[{transfer_id}] Stage1 P={prefill_url} failed: {e}")
+            raise
+        t_s1_done = time.perf_counter()
+
+        # Get engine_id
+        engine_id = await _ensure_engine_id(prefill_host)
+
+        # Build D payload
+        req_data["kv_transfer_params"] = {
+            "do_remote_prefill": True,
+            "do_remote_decode": False,
+            "transfer_id": transfer_id,
+            "remote_engine_id": engine_id,
+            "remote_bootstrap_addr": f"http://{prefill_host}:8998",
+        }
+
+        # Send to D
+        decode_req = client.build_request(
+            "POST", f"{decode_url}{api_path}", json=req_data,
+            timeout=httpx.Timeout(args_parsed.timeout),
+        )
+        t_decode_send = time.perf_counter()
+        decode_resp = await client.send(decode_req, stream=True)
+        decode_resp.raise_for_status()
+
+        t_first_token = time.perf_counter()
+
+        async def stream_response():
+            byte_count = 0
+            first_token_seen = False
+            t_first = t_first_token
+            try:
+                async for chunk in decode_resp.aiter_bytes():
+                    byte_count += len(chunk)
+                    if not first_token_seen and byte_count > 0:
+                        first_token_seen = True
+                        t_first = time.perf_counter()
+                    yield chunk
+            finally:
+                await decode_resp.aclose()
+                t_total = time.perf_counter() - t0
+                t_s1 = t_s1_done - t_s1_start
+                t_s3 = t_first - t_decode_send
+                logger.info(
+                    f"[PERF_V2S {transfer_id[:8]}] prompt={prompt_len} out={output_len} "
+                    f"S1_prefill={t_s1:.3f}s S3_Dsetup={t_s3:.3f}s total={t_total:.3f}s"
+                )
+
+        return StreamingResponse(
+            stream_response(),
+            media_type="text/event-stream" if stream_flag else "application/json",
+            headers={"X-Request-ID": transfer_id, "X-PD-Proxy": "v2-serial"},
+        )
+
+    # ── V3 parallel mode ──
 
     # ── Build P payload ──
     prefill_payload = _build_prefill_payload(req_data, transfer_id)
