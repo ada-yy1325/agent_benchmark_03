@@ -185,16 +185,16 @@ def _build_prefill_payload(original: dict, transfer_id: str) -> dict:
 async def pd_route(api_path: str, req_data: dict, request: Request) -> StreamingResponse:
     """Multi-P multi-D routing: pick P → prefill → get engine_id → pick D → decode."""
     transfer_id = f"pd-{uuid.uuid4().hex[:12]}"
-    t0 = time.perf_counter()
     stream_flag = bool(req_data.get("stream", False))
     prompt_len = len(req_data.get("prompt", ""))
+    output_len = req_data.get("max_tokens", req_data.get("max_completion_tokens", 0))
 
     # ── Stage 1: Pick P & prefill ──
     prefill_url = await _next_p()
     prefill_host = _extract_host(prefill_url)
     prefill_payload = _build_prefill_payload(req_data, transfer_id)
-    logger.info(f"[{transfer_id}] Stage1 → P={prefill_url} ({prompt_len} chars)")
 
+    t_prefill_start = time.perf_counter()
     try:
         prefill_resp = await client.post(
             f"{prefill_url}{api_path}", json=prefill_payload,
@@ -204,10 +204,12 @@ async def pd_route(api_path: str, req_data: dict, request: Request) -> Streaming
     except Exception as e:
         logger.error(f"[{transfer_id}] Stage1 P={prefill_url} failed: {e}")
         raise
+    t_prefill_done = time.perf_counter()
 
     # ── Stage 2: Get engine_id from P's bootstrap ──
-    await asyncio.sleep(0.1)
+    t_eng_start = time.perf_counter()
     engine_id = await _get_engine_id(prefill_host, transfer_id)
+    t_eng_done = time.perf_counter()
     if not engine_id:
         logger.warning(f"[{transfer_id}] engine_id MISSING from {prefill_host}")
 
@@ -220,28 +222,41 @@ async def pd_route(api_path: str, req_data: dict, request: Request) -> Streaming
         "remote_engine_id": engine_id,
         "remote_bootstrap_addr": f"http://{prefill_host}:8998",
     }
-    logger.info(f"[{transfer_id}] Stage3 → D={decode_url} (kv={'yes' if engine_id else 'no'})")
 
     decode_req = client.build_request(
         "POST", f"{decode_url}{api_path}", json=req_data,
         timeout=httpx.Timeout(args_parsed.timeout),
     )
+    t_decode_send = time.perf_counter()
     decode_resp = await client.send(decode_req, stream=True)
     decode_resp.raise_for_status()
 
-    elapsed = time.perf_counter() - t0
+    t_first_token = time.perf_counter()
     ct = decode_resp.headers.get("content-type",
         "text/event-stream" if stream_flag else "application/json")
 
     async def stream_response():
         byte_count = 0
+        first_token_seen = False
+        t_first = t_first_token
         try:
             async for chunk in decode_resp.aiter_bytes():
                 byte_count += len(chunk)
+                if not first_token_seen and byte_count > 0:
+                    first_token_seen = True
+                    t_first = time.perf_counter()
                 yield chunk
         finally:
             await decode_resp.aclose()
-            logger.info(f"[{transfer_id}] Done {elapsed:.1f}s {byte_count}B kv={'yes' if engine_id else 'no'}")
+            t_total = time.perf_counter() - t_prefill_start
+            t_s1 = t_prefill_done - t_prefill_start
+            t_s2 = t_eng_done - t_eng_start
+            t_s3_setup = t_first - t_decode_send
+            logger.info(
+                f"[PERF {transfer_id[:8]}] prompt={prompt_len} out={output_len} "
+                f"S1_prefill={t_s1:.3f}s S2_engine={t_s2:.3f}s "
+                f"S3_Dsetup_first={t_s3_setup:.3f}s total={t_total:.3f}s"
+            )
 
     return StreamingResponse(
         stream_response(),
