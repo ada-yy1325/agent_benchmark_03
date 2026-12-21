@@ -174,6 +174,8 @@ def start_tmux(num_prefill=1, num_decode=1, stagger=False):
         # starting the next one (avoid disk I/O contention during weight loading)
         if stagger and role == "prefill":
             log_path = f"{T}/{role}_{idx}.log"
+            # Truncate old log so we don't match stale "startup complete"
+            open(log_path, "w").close()
             print(f"[stagger] waiting for {sn} to finish loading weights...")
             waited = 0
             while waited < 3600:  # 1 hour timeout
