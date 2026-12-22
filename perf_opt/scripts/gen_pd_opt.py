@@ -88,9 +88,6 @@ def gen(max_seqs=96, batching=24576, spec=1, eager=True, gpu_util=0.9,
         kv_rank += 1
 
     for name, role, port, devices, tp, dlp, kr, kvp, max_seqs_val in configs:
-        sc = {"method": "mtp", "num_speculative_tokens": spec}
-        if eager:
-            sc["enforce_eager"] = True
         cc = json.dumps({"cudagraph_mode": "FULL_DECODE_ONLY"})
         kv_cfg = kc(role, kr, kvp)
 
@@ -102,7 +99,16 @@ def gen(max_seqs=96, batching=24576, spec=1, eager=True, gpu_util=0.9,
             f"--data-parallel-size 1 --data-parallel-address localhost "
             f"--data-parallel-rpc-port {dlp} "
             f"--enable-expert-parallel --quantization ascend --block-size 128 "
-            f"--speculative-config '{json.dumps(sc)}' "
+        )
+
+        # MTP speculative config (spec >= 0 means use MTP; spec < 0 means disable entirely)
+        if spec >= 0:
+            sc = {"method": "mtp", "num_speculative_tokens": spec}
+            if eager:
+                sc["enforce_eager"] = True
+            args += f"--speculative-config '{json.dumps(sc)}' "
+
+        args += (
             f"--compilation-config '{cc}' "
             f"--kv-transfer-config '{kv_cfg}' "
             f"--additional-config '{AC}' "
@@ -207,11 +213,14 @@ def down(num_prefill=1, num_decode=1):
 
 if __name__ == "__main__":
     p = ap.ArgumentParser(description="Multi-node PD generator")
-    p.add_argument("--max-seqs", type=int, default=128)
-    p.add_argument("--batching", type=int, default=32768)
-    p.add_argument("--spec", type=int, default=1, choices=[1, 2, 3])
-    p.add_argument("--gpu-util", type=float, default=0.92)
-    p.add_argument("--max-model-len", type=int, default=32768)
+    p.add_argument("--max-seqs", type=int, default=96)
+    p.add_argument("--batching", type=int, default=16384)
+    p.add_argument("--spec", type=int, default=1, choices=[0, 1, 2, 3], 
+                   help="Number of MTP speculative tokens (0=effectively off)")
+    p.add_argument("--mtp-off", action="store_true",
+                   help="Disable MTP speculative decoding entirely")
+    p.add_argument("--gpu-util", type=float, default=0.9)
+    p.add_argument("--max-model-len", type=int, default=16384)
     p.add_argument("--tp-size", type=int, default=8)
     p.add_argument("--num-p", "--num-prefill", type=int, default=1, dest="num_prefill")
     p.add_argument("--num-d", "--num-decode", type=int, default=1, dest="num_decode")
@@ -233,7 +242,8 @@ if __name__ == "__main__":
     if a.down:
         down(num_prefill=a.num_prefill, num_decode=a.num_decode)
     else:
-        gen(max_seqs=a.max_seqs, batching=a.batching, spec=a.spec,
+        spec_val = -1 if a.mtp_off else a.spec
+        gen(max_seqs=a.max_seqs, batching=a.batching, spec=spec_val,
             eager=not a.no_eager, gpu_util=a.gpu_util, max_model_len=a.max_model_len,
             num_prefill=a.num_prefill, num_decode=a.num_decode, tp_size=tp)
         if a.start:
