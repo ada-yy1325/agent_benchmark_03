@@ -107,6 +107,9 @@ def gen(max_seqs=96, batching=24576, spec=1, eager=True, gpu_util=0.9,
             if eager:
                 sc["enforce_eager"] = True
             args += f"--speculative-config '{json.dumps(sc)}' "
+        elif eager:
+            # Without MTP, still enforce eager to avoid NPU graph compilation (~4s)
+            args += "--enforce-eager "
 
         args += (
             f"--compilation-config '{cc}' "
